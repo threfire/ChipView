@@ -236,7 +236,9 @@ def scan_project(root):
         # 编译产物只从该目标输出目录或同名文件中挑选。
         keil.symbols = [p for p in symbols if p.is_relative_to(output) or p.stem.lower() == stem.lower()]
         keil.firmware = [p for p in firmware if p.is_relative_to(output) or p.stem.lower() == stem.lower()]
-    results.extend(cmake_targets)
+    # Prefer the GCC/CMake preset when both build definitions are available.
+    # Keil-only projects keep their original MDK target as the default.
+    results = cmake_targets + results
     if results:
         return results
     # CubeMX元数据优先读取根目录附近的IOC，忽略库源码中的芯片宏。

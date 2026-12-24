@@ -9,6 +9,7 @@ import json
 import keyword
 import logging
 import math
+import os
 from pathlib import Path
 import queue
 import re
@@ -33,9 +34,11 @@ from cmake_build import (build_command as cmake_build_command, configure_command
                          find_cmake, run_build as run_cmake_build)
 from memory_view import MemoryView
 from wheel_prbs_window import WheelPrbsWindow
+from github_updater import (GitHubUpdateError, check_latest_release, download_release,
+                            is_newer, launch_update_helper)
 
 APP_DIR = Path(__file__).resolve().parent
-APP_VERSION = '2.2.39'
+APP_VERSION = '2.2.40'
 EDITOR_DISK_CHECK_MS = 1000
 EDITOR_SOURCE_SUFFIXES = frozenset({
     '.c', '.h', '.cc', '.hh', '.cpp', '.hpp', '.cxx', '.hxx', '.c++', '.h++', '.ino', '.m', '.mm',
@@ -151,6 +154,124 @@ def editor_language(path):
     return 'Text'
 
 
+EDITOR_C_FAMILY_SUFFIXES = frozenset({
+    '.c', '.h', '.cc', '.hh', '.cpp', '.hpp', '.cxx', '.hxx', '.c++', '.h++', '.ino',
+    '.m', '.mm', '.rs', '.go', '.java', '.kt', '.kts', '.cs', '.fs', '.fsx', '.vb',
+    '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.php', '.swift', '.groovy', '.dart',
+    '.scala', '.v', '.sv', '.vh', '.svh',
+})
+EDITOR_C_FAMILY_KEYWORDS = (EDITOR_KEYWORDS + ' fn let mut impl trait pub use mod crate super self match '
+                            'where async await move ref dyn loop in out do if for range defer go select '
+                            'package func var const map chan interface struct type fallthrough nil '
+                            'extends implements throws final abstract synchronized strictfp transient native '
+                            'package import this super static enum interface record sealed permits var '
+                            'fun val object companion data open override internal lateinit by lazy '
+                            'delegate as is typeof operator get set init this base new try catch finally '
+                            'namespace using readonly ref out params foreach async await yield throw throws '
+                            'export default function return class constructor extends import from let const '
+                            'undefined null true false void public private protected static async await '
+                            'interface type declare keyof infer satisfies namespace require module '
+                            'echo define include require include_once require_once public protected private '
+                            'function fn func')
+EDITOR_PATTERNS.update({
+    'curly': re.compile(
+        r'(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)|'
+        r'(?P<string>`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|'
+        r'(?P<number>\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)[uUlLfF]*\b)|'
+        rf'(?P<keyword>\b(?:{EDITOR_C_FAMILY_KEYWORDS.replace(" ", "|")})\b)|'
+        r'(?P<constant>\b[A-Z_][A-Z0-9_]{2,}\b)|'
+        r'(?P<function>\b[A-Za-z_]\w*(?=[ \t]*\())', re.MULTILINE),
+    'script': re.compile(
+        r'(?P<comment>#[^\n]*)|(?P<string>"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|'
+        r'(?P<number>\b\d+(?:\.\d+)?\b)|'
+        r'(?P<keyword>\b(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|function|return|'
+        r'break|continue|in|select|try|catch|finally|throw|param|begin|process|end|class|switch|'
+        r'foreach|where|using|namespace|filter|workflow|parallel|sequence)\b)|'
+        r'(?P<function>\b[A-Za-z_]\w*(?=[ \t]*\())', re.IGNORECASE),
+    'data': re.compile(
+        r'(?P<comment>#[^\n]*|//[^\n]*)|'
+        r'(?P<string>"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|'
+        r'(?P<number>\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|'
+        r'(?P<keyword>\b(?:true|false|null|yes|no|on|off|inf|nan)\b)|'
+        r'(?P<type>^[ \t]*[A-Za-z_][\w.-]*(?=\s*[:=]))', re.IGNORECASE | re.MULTILINE),
+    'json': re.compile(
+        r'(?P<string>"(?:\\.|[^"\\\n])*")|'
+        r'(?P<number>\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|'
+        r'(?P<keyword>\b(?:true|false|null)\b)'),
+    'sql': re.compile(
+        r'(?P<comment>--[^\n]*|/\*[\s\S]*?\*/)|'
+        r'(?P<string>\'(?:\'\'|[^\'])*\'|"(?:""|[^"])*")|'
+        r'(?P<number>\b\d+(?:\.\d+)?\b)|'
+        r'(?P<keyword>\b(?:select|from|where|insert|into|values|update|set|delete|create|alter|drop|'
+        r'table|index|view|join|left|right|inner|outer|on|as|and|or|not|null|is|in|like|between|'
+        r'group|by|order|having|limit|offset|primary|foreign|key|references|constraint|unique|'
+        r'default|case|when|then|else|end|begin|commit|rollback|transaction|count|sum|avg|min|max)\b)',
+        re.IGNORECASE),
+    'markup': re.compile(
+        r'(?P<comment><!--[\s\S]*?-->)|'
+        r'(?P<string>"[^"\n]*"|\'[^\'\n]*\')|'
+        r'(?P<preprocessor></?[A-Za-z][\w:.-]*|/?>)|'
+        r'(?P<type>\b[A-Za-z_:][\w:.-]*(?=\s*=))|'
+        r'(?P<keyword>\b(?:DOCTYPE|ENTITY|PUBLIC|SYSTEM)\b)', re.IGNORECASE),
+    'css': re.compile(
+        r'(?P<comment>/\*[\s\S]*?\*/)|(?P<string>"[^"\n]*"|\'[^\'\n]*\')|'
+        r'(?P<number>#[\da-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|em|rem|vh|vw|%)?\b)|'
+        r'(?P<keyword>\b(?:important|inherit|initial|unset|revert|auto|none|block|flex|grid|absolute|'
+        r'relative|fixed|sticky|solid|transparent)\b)', re.IGNORECASE),
+    'markdown': re.compile(
+        r'(?P<preprocessor>^#{1,6}[^\n]*|^```[^\n]*)|'
+        r'(?P<string>`[^`]*`|\[[^\]]+\]\([^)]*\))|'
+        r'(?P<keyword>\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_)', re.MULTILINE),
+    'assembly': re.compile(
+        r'(?P<comment>;[^\n]*|^[ \t]*@[^\n]*)|'
+        r'(?P<string>"[^"\n]*"|\'[^\'\n]*\')|'
+        r'(?P<number>\b(?:0x[\da-fA-F]+|\d+)\b)|'
+        r'(?P<keyword>\b(?:adc|add|adr|and|asr|b|bic|bl|bx|cbnz|cbz|cmp|cmn|eor|ldr|ldm|lsl|lsr|mov|'
+        r'mrs|msr|mul|mvn|neg|orr|pop|push|ror|rsb|sbc|str|stm|sub|svc|tst|wfe|wfi|yield|section|'
+        r'global|extern|equ|align|include|end|proc|endp|movs|adds|subs|blx|nop|dmb|dsb|isb)\b)',
+        re.IGNORECASE | re.MULTILINE),
+    'vhdl': re.compile(
+        r'(?P<comment>--[^\n]*)|(?P<string>"[^"\n]*")|(?P<number>\b\d+(?:\.\d+)?\b)|'
+        r'(?P<keyword>\b(?:architecture|begin|case|component|constant|downto|else|elsif|end|entity|'
+        r'for|function|generate|generic|if|in|inout|is|library|loop|map|of|out|package|port|process|'
+        r' signal|then|to|type|use|variable|when|while|with|unsigned|signed|std_logic|std_logic_vector)\b)',
+        re.IGNORECASE),
+})
+
+
+def editor_pattern_for(path):
+    path = Path(path)
+    filename = path.name.casefold()
+    if filename == 'cmakelists.txt' or filename in ('makefile', 'gnumakefile', 'dockerfile', 'containerfile'):
+        return EDITOR_PATTERNS['data']
+    suffix = path.suffix.lower()
+    if suffix in ('.py', '.pyi', '.pyw'):
+        return EDITOR_PATTERNS['py']
+    if suffix in EDITOR_C_FAMILY_SUFFIXES:
+        return EDITOR_PATTERNS['c'] if suffix in ('.c', '.h', '.cc', '.hh', '.cpp', '.hpp') else EDITOR_PATTERNS['curly']
+    if suffix in ('.sh', '.bash', '.zsh', '.fish', '.ps1', '.psm1', '.psd1', '.bat', '.cmd', '.rb', '.pl', '.pm', '.r', '.lua'):
+        return EDITOR_PATTERNS['script']
+    if suffix in ('.json', '.json5', '.jsonc'):
+        return EDITOR_PATTERNS['data'] if suffix != '.json' else EDITOR_PATTERNS['json']
+    if suffix in ('.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.properties', '.env', '.cmake', '.mk', '.make'):
+        return EDITOR_PATTERNS['data']
+    if suffix == '.sql':
+        return EDITOR_PATTERNS['sql']
+    if suffix in ('.html', '.htm', '.xml', '.xsd', '.xsl', '.xslt', '.vue', '.svelte'):
+        return EDITOR_PATTERNS['markup']
+    if suffix in ('.css', '.scss', '.sass', '.less'):
+        return EDITOR_PATTERNS['css']
+    if suffix in ('.md', '.rst'):
+        return EDITOR_PATTERNS['markdown']
+    if suffix in ('.s', '.asm'):
+        return EDITOR_PATTERNS['assembly']
+    if suffix in ('.vhd', '.vhdl'):
+        return EDITOR_PATTERNS['vhdl']
+    if suffix == '.ipynb':
+        return EDITOR_PATTERNS['json']
+    return None
+
+
 class DocumentStack(ttk.Frame):
     def __init__(self, master):
         super().__init__(master)
@@ -224,6 +345,13 @@ class ChipView(Workbench, tk.Tk):
             appearance = {}
         if not isinstance(appearance, dict):
             appearance = {}
+        try:
+            self.editor_default_font_size = max(8, min(24, int(appearance.get('editor_font_size', 10))))
+        except (TypeError, ValueError):
+            self.editor_default_font_size = 10
+        self.editor_font_size = self.editor_default_font_size
+        self.editor_font_size_var = tk.StringVar(value=str(self.editor_default_font_size))
+        self.update_checking = False
         self.theme_var = tk.StringVar(value=appearance.get('theme', '深色'))
         self.accent_var = tk.StringVar(value=appearance.get('accent', '蓝色'))
         self.release_notes_seen = str(appearance.get('release_notes_seen', ''))
@@ -1409,6 +1537,7 @@ class ChipView(Workbench, tk.Tk):
         goto_menu.add_command(label='查找…', command=self.focus_editor_find, accelerator='Ctrl+F')
         tools_menu = tk.Menu(self.menu_bar, tearoff=False)
         tools_menu.add_command(label='轮式底盘 PRBS 辨识', command=lambda: self.show_workspace('wheel_prbs'))
+        tools_menu.add_command(label='检查软件更新', command=self.check_for_updates)
         tools_menu.add_command(label='波形分析与记录…', command=self.show_analysis)
         tools_menu.add_command(label='调试面板…', command=self.show_debug)
         tools_menu.add_command(label='暂停后快照', command=lambda: self.worker.submit('debug_action', 'snapshot'))
@@ -1514,11 +1643,13 @@ class ChipView(Workbench, tk.Tk):
         self.release_notes_unread = False
         self._release_bell_icon = make_bell_icon(self, self.palette['muted'], False, 18)
         self.release_notes_button.configure(image=self._release_bell_icon)
+
         try:
             APPEARANCE_PATH.parent.mkdir(parents=True, exist_ok=True)
             APPEARANCE_PATH.write_text(json.dumps({
                 'theme': self.theme_var.get(), 'accent': self.accent_var.get(),
                 'release_notes_seen': self.release_notes_seen,
+                'editor_font_size': self.editor_default_font_size,
             }, ensure_ascii=False), encoding='utf-8')
         except OSError as exc:
             self.status_var.set(f'更新记录已打开，但未能保存已读状态：{exc}')
@@ -1577,6 +1708,72 @@ class ChipView(Workbench, tk.Tk):
         self._queue_taskbar_icon(window)
         return window
 
+    def check_for_updates(self):
+        if self.update_checking:
+            return
+        if not getattr(sys, 'frozen', False):
+            messagebox.showinfo('检查更新', '在线更新安装仅在打包版 ChipView 中可用。', parent=self)
+            return
+        self.update_checking = True
+        self.status_var.set('正在检查 GitHub Release…')
+
+        def check():
+            try:
+                result = (check_latest_release(), '')
+            except GitHubUpdateError as exc:
+                result = (None, str(exc))
+            self.events.put(('update_check_done', result))
+
+        threading.Thread(target=check, name='ChipViewUpdateCheck', daemon=True).start()
+
+    def _handle_update_check(self, payload):
+        self.update_checking = False
+        release, error = payload
+        if error:
+            self.status_var.set('检查更新失败')
+            messagebox.showerror('检查更新失败', error, parent=self)
+            return
+        if release is None or not is_newer(release.version, APP_VERSION):
+            self.status_var.set(f'当前已是最新版本 {APP_VERSION}')
+            messagebox.showinfo('检查更新', f'当前版本 {APP_VERSION} 已是最新版本。', parent=self)
+            return
+        notes = release.notes.strip()
+        if len(notes) > 1800:
+            notes = notes[:1800] + '\n…'
+        prompt = f'发现新版本 {release.version}，当前版本为 {APP_VERSION}。\n\n{notes or "此版本没有附带更新说明。"}\n\n现在下载并更新吗？'
+        if not messagebox.askyesno('发现 ChipView 更新', prompt, parent=self, default='no'):
+            return
+        self.status_var.set(f'正在下载 ChipView {release.version}…')
+        destination = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ChipView' / 'update' / 'ChipView.exe.new'
+
+        def download():
+            try:
+                path = download_release(release, destination)
+                result = (str(path), '')
+            except (GitHubUpdateError, OSError) as exc:
+                result = ('', str(exc))
+            self.events.put(('update_download_done', (result, release.version)))
+
+        threading.Thread(target=download, name='ChipViewUpdateDownload', daemon=True).start()
+
+    def _handle_update_download(self, payload):
+        (path, error), version = payload
+        if error:
+            self.status_var.set('更新下载失败')
+            messagebox.showerror('更新下载失败', error, parent=self)
+            return
+        self.status_var.set(f'ChipView {version} 下载并校验完成')
+        if not messagebox.askyesno('准备安装更新', '更新文件已校验。现在退出 ChipView 并安装更新吗？',
+                                   parent=self, default='no'):
+            return
+        try:
+            launch_update_helper(path, sys.executable, os.getpid())
+        except GitHubUpdateError as exc:
+            self.status_var.set('无法启动更新辅助程序')
+            messagebox.showerror('无法安装更新', str(exc), parent=self)
+            return
+        self.close()
+
     def show_about(self):
         messagebox.showinfo('关于 ChipView',
                             f'ChipView\n版本 {APP_VERSION}\n\n'
@@ -1594,10 +1791,23 @@ class ChipView(Workbench, tk.Tk):
             accent = ttk.Combobox(body, textvariable=self.accent_var, values=tuple(ACCENTS), state='readonly', width=16)
             accent.grid(row=2, column=1, sticky='ew')
             accent.bind('<<ComboboxSelected>>', self.change_appearance)
+            ttk.Label(body, text='代码默认字号').grid(row=5, column=0, sticky='w', padx=(0, 24), pady=8)
+            font_size = ttk.Spinbox(body, from_=8, to=24, width=8, textvariable=self.editor_font_size_var)
+            font_size.grid(row=5, column=1, sticky='w')
+            font_size.bind('<FocusOut>', self.change_appearance)
+            font_size.bind('<Return>', self.change_appearance)
             ttk.Label(body, text='即时应用并自动保存', style='Muted.TLabel').grid(row=3, column=0, columnspan=2, sticky='w', pady=(16, 0))
         self.show_config('appearance', toggle=toggle)
 
     def change_appearance(self, event=None):
+        try:
+            font_size = max(8, min(24, int(self.editor_font_size_var.get())))
+        except (TypeError, ValueError):
+            font_size = self.editor_font_size
+            self.editor_font_size_var.set(str(font_size))
+        self.editor_font_size = self.editor_default_font_size = font_size
+        for document in self._editor_documents.values():
+            document['text'].configure(font=('Consolas', font_size))
         self._apply_theme()
         def recolor(widget):
             kind = widget.winfo_class()
@@ -1661,6 +1871,7 @@ class ChipView(Workbench, tk.Tk):
             APPEARANCE_PATH.write_text(json.dumps({
                 'theme': self.theme_var.get(), 'accent': self.accent_var.get(),
                 'release_notes_seen': self.release_notes_seen,
+                'editor_font_size': self.editor_default_font_size,
             }, ensure_ascii=False), encoding='utf-8')
         except OSError as exc:
             self.status_var.set(f'个性化设置保存失败：{exc}')
@@ -2019,7 +2230,6 @@ class ChipView(Workbench, tk.Tk):
     def _build_editor(self, body):
         body.rowconfigure(1, weight=1)
         body.columnconfigure(0, weight=1)
-        self.editor_font_size = 10
         self.editor_tabs = DocumentStack(body)
         self.editor_tabs.grid(row=1, column=0, sticky='nsew')
         self.editor_tabs.bind('<<NotebookTabChanged>>', self._editor_tab_changed)
@@ -2193,9 +2403,7 @@ class ChipView(Workbench, tk.Tk):
             return
         document['refresh_after'] = None
         editor = document['text']
-        suffix = path.suffix.lower()
-        pattern = EDITOR_PATTERNS.get('py' if suffix == '.py' else 'c' if suffix in (
-            '.c', '.h', '.cpp', '.hpp', '.cc', '.hh') else '')
+        pattern = editor_pattern_for(path)
         if pattern:
             first_line = int(editor.index('@0,0').split('.')[0])
             last_line = first_line
@@ -2307,8 +2515,19 @@ class ChipView(Workbench, tk.Tk):
 
     def _zoom_editor(self, path, event):
         self.editor_font_size = max(8, min(24, self.editor_font_size + (1 if event.delta > 0 else -1)))
+        self.editor_default_font_size = self.editor_font_size
+        self.editor_font_size_var.set(str(self.editor_default_font_size))
         for document in self._editor_documents.values():
             document['text'].configure(font=('Consolas', self.editor_font_size))
+        try:
+            APPEARANCE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            APPEARANCE_PATH.write_text(json.dumps({
+                'theme': self.theme_var.get(), 'accent': self.accent_var.get(),
+                'release_notes_seen': self.release_notes_seen,
+                'editor_font_size': self.editor_default_font_size,
+            }, ensure_ascii=False), encoding='utf-8')
+        except OSError:
+            pass
         return 'break'
 
     def focus_editor_find(self, event=None):
@@ -3072,7 +3291,7 @@ class ChipView(Workbench, tk.Tk):
     def _sync_build_tool_ui(self, target=None):
         target = target or self._project_target()
         if getattr(target, 'build_system', 'keil') == 'cmake':
-            self.build_tool_label.configure(text='CMake Preset')
+            self.build_tool_label.configure(text='CMake / GCC')
             self.choose_build_tool_button.configure(state='disabled')
             self.uv4_entry.grid_remove()
             self.cmake_preset_var.set(getattr(target, 'build_preset', '') or '未配置')
@@ -3695,7 +3914,7 @@ class ChipView(Workbench, tk.Tk):
                 result, output, built_target, header, build_system, artifacts = payload
                 state = build_status(result) if build_system == 'keil' else ('success' if result == 0 else 'error')
                 build_label = {'success': '编译成功', 'warning': '编译完成（有警告）', 'error': '编译失败'}[state]
-                tool_name = 'MDK5' if build_system == 'keil' else 'CMake'
+                tool_name = 'MDK5' if build_system == 'keil' else 'CMake / GCC'
                 summary = f'{tool_name} {build_label} (exit {result})'
                 empty_output = 'Keil 未写出构建日志。' if build_system == 'keil' else 'CMake 未输出构建诊断信息。'
                 self._set_build_output(f'{header}\n\n{output or empty_output}\n\n{summary}\n')
@@ -3796,6 +4015,10 @@ class ChipView(Workbench, tk.Tk):
                     self._flash_symbol_note = f' · 无法加载 {path.name} 的符号：{issue}'
                 else:
                     self._flash_symbol_note = f' · {path.name} 没有找到匹配的配套符号文件'
+            elif kind == 'update_check_done':
+                self._handle_update_check(payload)
+            elif kind == 'update_download_done':
+                self._handle_update_download(payload)
             elif kind == 'samples':
                 if self.connected and not self.flashing:
                     self._accept_samples(payload)

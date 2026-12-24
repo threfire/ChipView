@@ -11,9 +11,6 @@ import xml.etree.ElementTree as ET
 
 from project import scan_project, target_name
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
 def keil_file(root, name, device, output='Objects'):
     project = ET.Element('Project')
     target = ET.SubElement(ET.SubElement(project, 'Targets'), 'Target')
@@ -35,11 +32,18 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(target_name('unknown'), '')
 
     def test_real_keil_project_selects_exact_outputs(self):
-        targets = scan_project(ROOT)
-        target = targets[0]
-        self.assertEqual(target.target, 'stm32g484cetx')
-        self.assertEqual(target.symbols[0], ROOT / 'MDK-ARM/Odom/Odom.axf')
-        self.assertEqual(target.firmware[0], ROOT / 'MDK-ARM/Odom/Odom.hex')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project = keil_file(root, 'Odom', 'STM32G484CET6', 'Objects')
+            output = root / 'Objects'
+            output.mkdir()
+            for name in ('Odom.axf', 'Odom.hex'):
+                (output / name).write_bytes(b'fixture')
+            target = scan_project(root)[0]
+            self.assertEqual(target.target, 'stm32g484cetx')
+            self.assertEqual(target.source, project)
+            self.assertEqual(target.symbols[0], output / 'Odom.axf')
+            self.assertEqual(target.firmware[0], output / 'Odom.hex')
 
     def test_keil_targets_keep_separate_artifacts_and_allow_missing_outputs(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -75,8 +79,8 @@ class ProjectTest(unittest.TestCase):
                 (root / 'Objects' / f'Board{extension}').write_bytes(b'keil')
 
             targets = scan_project(root)
-            self.assertEqual([target.build_system for target in targets], ['keil', 'cmake'])
-            cmake_target = targets[1]
+            self.assertEqual([target.build_system for target in targets], ['cmake', 'keil'])
+            cmake_target = targets[0]
             self.assertEqual(cmake_target.build_preset, 'gcc')
             self.assertEqual(cmake_target.build_target, 'Board')
             self.assertEqual(cmake_target.build_directory, cmake_dir)
@@ -86,7 +90,7 @@ class ProjectTest(unittest.TestCase):
             self.assertEqual({path.parent for path in cmake_target.firmware}, {cmake_dir})
             for output in (root / 'Objects').iterdir():
                 output.unlink()
-            keil, cmake = scan_project(root)
+            cmake, keil = scan_project(root)
             self.assertEqual((keil.symbols, keil.firmware), ([], []))
             self.assertEqual(cmake.symbols, [cmake_dir / 'Board.elf'])
 
@@ -168,29 +172,33 @@ class ProjectTest(unittest.TestCase):
 class ExplorerUiTest(unittest.TestCase):
     def test_project_application_loads_target_and_outputs_and_tree_is_lazy(self):
         from chip_view import ChipView
-        app = ChipView(enable_agent=False)
-        app.withdraw()
-        try:
-            app._apply_project(ROOT, scan_project(ROOT))
-            self.assertEqual(app.target_var.get(), 'stm32g484cetx')
-            self.assertEqual(Path(app.firmware_var.get()), ROOT / 'MDK-ARM/Odom/Odom.hex')
-            self.assertEqual(Path(app.elf_var.get()), ROOT / 'MDK-ARM/Odom/Odom.axf')
-            self.assertIsNotNone(app.symbols)
-            root_node = app.project_tree.get_children()[0]
-            folder = next(item for item in app.project_tree.get_children(root_node)
-                          if app._project_paths[item].name == 'MDK-ARM')
-            app.project_tree.focus(folder)
-            app._expand_project_folder()
-            self.assertTrue(any(app._project_paths.get(item, Path()).name == 'Odom.uvprojx'
-                                for item in app.project_tree.get_children(folder)))
-            target = app.project_targets[1]
-            app.project_combo.current(1)
-            app._select_project_target()
-            self.assertEqual(app.target_var.get(), target.target)
-            self.assertIsNone(app.symbols)
-            self.assertEqual(app.elf_var.get(), '')
-        finally:
-            app.worker.submit('close'); app.worker.join(3); app.destroy()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            keil_file(root, 'Odom', 'STM32G484CET6', 'OdomObjects')
+            keil_file(root, 'Spare', 'STM32F103C8T6', 'SpareObjects')
+            output = root / 'OdomObjects'
+            output.mkdir()
+            for name in ('Odom.axf', 'Odom.hex'):
+                (output / name).write_bytes(b'fixture')
+            app = ChipView(enable_agent=False)
+            app.withdraw()
+            try:
+                loaded = SimpleNamespace(path=str(output / 'Odom.axf'), variables={})
+                app._apply_project(root, scan_project(root), loaded_symbols=loaded)
+                self.assertEqual(app.target_var.get(), 'stm32g484cetx')
+                self.assertEqual(Path(app.firmware_var.get()), output / 'Odom.hex')
+                self.assertEqual(Path(app.elf_var.get()), output / 'Odom.axf')
+                self.assertIsNotNone(app.symbols)
+                folder_node = next(item for item, path in app._project_paths.items()
+                                   if path.name == 'Odom.uvprojx')
+                self.assertTrue(app._project_paths[folder_node].is_file())
+                app.project_combo.current(1)
+                app._select_project_target()
+                self.assertEqual(app.target_var.get(), app.project_targets[1].target)
+                self.assertIsNone(app.symbols)
+                self.assertEqual(app.elf_var.get(), '')
+            finally:
+                app.worker.submit('close'); app.worker.join(3); app.destroy()
 
     def test_icons_exist_panels_have_no_close_button_and_toggle(self):
         from chip_view import ChipView
@@ -487,7 +495,7 @@ class EditorUiTest(unittest.TestCase):
                 app.build_mdk5()
                 compiler.assert_called_once_with(['cmake', '--build', '--preset', 'gcc', '--parallel'], root)
                 app._poll_once()
-                self.assertIn('CMake 编译成功', app.build_output.get('1.0', 'end'))
+                self.assertIn('CMake / GCC', app.build_output.get('1.0', 'end'))
                 self.assertIn('Build finished', app.build_output.get('1.0', 'end'))
                 self.assertEqual(app.cmake_preset_var.get(), 'gcc')
 

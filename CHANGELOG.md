@@ -1,5 +1,12 @@
 # ChipView 更新记录
 
+## 2.2.40
+
+- 有 CMake/GCC 预设时优先选择 GCC 构建目标，同时保留仅 MDK 工程的兼容构建。
+- 扩展 C/C++、Rust、Go、Java、JavaScript/TypeScript、Shell、PowerShell、JSON、YAML、SQL、HTML、CSS 和 Markdown 等文件的语法着色。
+- 代码编辑器字号可在个性化设置中调整并记忆，Ctrl+滚轮调整也会保存为下次打开的默认字号。
+- 增加 GitHub Releases 在线检查、SHA-256 校验、下载及退出后替换更新流程。
+
 ## 2.2.39
 
 - 新增轮式底盘 PRBS 辨识工作区页，支持参数校验、明确启动确认、手动停止、运行状态、实时曲线、采样频率显示和 CSV 导出。
