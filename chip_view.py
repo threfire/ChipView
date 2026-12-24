@@ -38,7 +38,9 @@ from github_updater import (GitHubUpdateError, check_latest_release, download_re
                             is_newer, launch_update_helper)
 
 APP_DIR = Path(__file__).resolve().parent
-APP_VERSION = '2.2.40'
+APP_VERSION = '2.2.41'
+DEFAULT_SWD_FREQUENCY_KHZ = 1000
+SWD_FREQUENCY_OPTIONS_KHZ = ('100', '500', '1000', '2000', '4000', '5000', '10000', '20000')
 EDITOR_DISK_CHECK_MS = 1000
 EDITOR_SOURCE_SUFFIXES = frozenset({
     '.c', '.h', '.cc', '.hh', '.cpp', '.hpp', '.cxx', '.hxx', '.c++', '.h++', '.ino', '.m', '.mm',
@@ -350,7 +352,13 @@ class ChipView(Workbench, tk.Tk):
         except (TypeError, ValueError):
             self.editor_default_font_size = 10
         self.editor_font_size = self.editor_default_font_size
+        try:
+            self.swd_default_frequency_khz = max(
+                10, min(20000, int(appearance.get('swd_frequency_khz', DEFAULT_SWD_FREQUENCY_KHZ))))
+        except (TypeError, ValueError):
+            self.swd_default_frequency_khz = DEFAULT_SWD_FREQUENCY_KHZ
         self.editor_font_size_var = tk.StringVar(value=str(self.editor_default_font_size))
+        self.swd_frequency_var = tk.StringVar(value=str(self.swd_default_frequency_khz))
         self.update_checking = False
         self.theme_var = tk.StringVar(value=appearance.get('theme', '深色'))
         self.accent_var = tk.StringVar(value=appearance.get('accent', '蓝色'))
@@ -360,6 +368,7 @@ class ChipView(Workbench, tk.Tk):
         self.title('ChipView · SWD调试工具')
         self.geometry('1280x820')
         self.minsize(1040, 700)
+        self._center_window(self, 1280, 820)
         icon = APP_DIR / 'assets/chipview.png'
         if icon.exists():
             self._icon = tk.PhotoImage(file=str(icon))
@@ -388,6 +397,9 @@ class ChipView(Workbench, tk.Tk):
         self.stats = deque()
         self.total_sample_frames = 0
         self._closing = False
+        self._bottom_layout_after = None
+        self._quick_connect_after_probe_refresh = False
+        self._quick_disconnect_pending = False
         self._custom_maximized = False
         self._restore_window_rect = None
         self.symbols_match = None
@@ -396,7 +408,7 @@ class ChipView(Workbench, tk.Tk):
         self.init_workbench()
         self.probe_var = tk.StringVar()
         self.target_var = tk.StringVar(value='stm32g484cetx')
-        self.clock_var = tk.StringVar(value='1000')
+        self.clock_var = tk.StringVar(value=str(self.swd_default_frequency_khz))
         self.pack_var = tk.StringVar(value=find_pack())
         self.elf_var = tk.StringVar()
         self.filter_var = tk.StringVar()
@@ -442,6 +454,26 @@ class ChipView(Workbench, tk.Tk):
         self.after(100, self.refresh_probes)
         self.after(40, self._poll)
         self.after(EDITOR_DISK_CHECK_MS, self._poll_editor_disk_changes)
+
+    def _center_window(self, window, width, height):
+        window.geometry(f'{width}x{height}')
+        window.update_idletasks()
+        width = window.winfo_width()
+        height = window.winfo_height()
+        screen_width = window.winfo_screenwidth()
+        screen_height = window.winfo_screenheight()
+        frame_x = window.winfo_rootx() - window.winfo_x()
+        frame_y = window.winfo_rooty() - window.winfo_y()
+        if window is self:
+            x = (screen_width - width) // 2 - frame_x
+            y = (screen_height - height) // 2 - frame_y
+        else:
+            self.update_idletasks()
+            x = self.winfo_rootx() + (self.winfo_width() - width) // 2 - frame_x
+            y = self.winfo_rooty() + (self.winfo_height() - height) // 2 - frame_y
+        x = max(0, min(x, screen_width - width))
+        y = max(0, min(y, screen_height - height))
+        window.geometry(f'+{x}+{y}')
 
     def _queue_taskbar_icon(self, window):
         callback = window.after_idle(lambda: self._set_taskbar_icon(window))
@@ -618,15 +650,21 @@ class ChipView(Workbench, tk.Tk):
         canvas = getattr(self, 'info_row', None)
         if canvas is None or not canvas.winfo_exists():
             return
-        canvas.delete('bottom-surface')
-        self._layout_bottom_bar()
+        self._schedule_bottom_bar_layout()
+
+    def _schedule_bottom_bar_layout(self):
+        canvas = getattr(self, 'info_row', None)
+        if canvas is None or not canvas.winfo_exists() or self._bottom_layout_after is not None:
+            return
+        self._bottom_layout_after = canvas.after_idle(self._layout_bottom_bar)
 
     def _layout_bottom_bar(self):
+        self._bottom_layout_after = None
         canvas = getattr(self, 'info_row', None)
         windows = getattr(self, '_bottom_windows', None)
         if canvas is None or not windows or not canvas.winfo_exists():
             return
-        if not all(name in windows for name in ('agent', 'status', 'connection', 'context')):
+        if not all(name in windows for name in ('quick_connect', 'status', 'connection', 'context')):
             return
         if not hasattr(self, 'context_info_frame') or not hasattr(self, 'connection_frame'):
             return
@@ -638,9 +676,12 @@ class ChipView(Workbench, tk.Tk):
         context_left = right_edge - context_width
         connection_right = context_left - 14
         connection_left = connection_right - connection_width
-        status_left = 58
+        status_left = 98
         status_width = max(60, connection_left - status_left - 10)
-        canvas.coords(windows['agent'], 31, center_y)
+        items = getattr(self, '_bottom_items', {})
+        if 'agent' in items:
+            canvas.coords(items['agent'], 31, center_y)
+        canvas.coords(windows['quick_connect'], 70, center_y)
         canvas.coords(windows['status'], status_left + status_width / 2, center_y)
         canvas.itemconfigure(windows['status'], width=status_width)
         canvas.coords(windows['connection'], connection_right, center_y)
@@ -896,7 +937,7 @@ class ChipView(Workbench, tk.Tk):
             self.editor_info_label.pack(side='right')
         elif self.active_workspace == 'monitor':
             self.rate_label.pack(side='right')
-        self._layout_bottom_bar()
+        self._schedule_bottom_bar_layout()
 
     def close_workspace_tab(self, key):
         if isinstance(key, tuple):
@@ -1255,17 +1296,21 @@ class ChipView(Workbench, tk.Tk):
             self._bind_sidebar_tooltip(button, label)
             self.sidebar_buttons[label] = button
             self._sidebar_button_names[label] = name
-        self.agent_button = tk.Button(self.info_row, image=make_icon(self, 'agent', self.palette['muted']),
-                                       background=self.palette['background'], activebackground=self.palette['hover'],
-                                       relief='flat', borderwidth=0, width=36, height=32,
-                                       command=self.show_agent)
-        self._bottom_windows['agent'] = self.info_row.create_window(
-            31, 24, window=self.agent_button, width=36, height=32)
-        self.agent_dot = tk.Label(self.agent_button, text='\u25cf', background=self.palette['background'],
-                                  foreground=self.palette['muted'], font=('Segoe UI', 9))
-        self.agent_dot.place(relx=.72, rely=.63, anchor='center')
-        self.agent_dot.bind('<Button-1>', lambda _: self.show_agent())
-        self._bind_sidebar_tooltip(self.agent_button, 'Agent \u63a5\u5165')
+        self._agent_activity_icon = make_icon(self, 'agent', self.palette['muted'])
+        self._bottom_items = {
+            'agent': self.info_row.create_image(
+                31, 24, image=self._agent_activity_icon, anchor='center', tags=('agent-control',)),
+        }
+        self.info_row.tag_bind('agent-control', '<Button-1>', lambda _: self.show_agent())
+        self._quick_connect_icon = make_icon(self, 'connection', self.palette['muted'], 18)
+        self.quick_connect_button = tk.Button(
+            self.info_row, image=self._quick_connect_icon, command=self.toggle_quick_connection,
+            background=self.palette['background'], activebackground=self.palette['hover'],
+            relief='flat', borderwidth=0, width=36, height=32, anchor='center',
+            padx=0, pady=0, highlightthickness=0)
+        self._bottom_windows['quick_connect'] = self.info_row.create_window(
+            70, 24, window=self.quick_connect_button, width=36, height=32, anchor='center')
+        self._bind_sidebar_tooltip(self.quick_connect_button, '连接或断开 ST-Link / CMSIS-DAP')
         self.settings_button = tk.Button(self.sidebar, text='个性化',
                                         background=self.palette['panel'], foreground=self.palette['muted'],
                                         activebackground=self.palette['hover'], activeforeground=self.palette['text'],
@@ -1377,7 +1422,7 @@ class ChipView(Workbench, tk.Tk):
         self.target_combo.bind('<<ComboboxSelected>>', self._target_changed)
         ttk.Label(connect, text='SWD kHz').grid(row=4, column=0, columnspan=2, sticky='w')
         ttk.Combobox(connect, textvariable=self.clock_var,
-                     values=('100', '500', '1000', '2000', '4000'), width=7).grid(
+                     values=SWD_FREQUENCY_OPTIONS_KHZ, width=7).grid(
                          row=5, column=0, columnspan=2, sticky='ew', pady=(3, 0))
         actions = ttk.Frame(connect)
         actions.grid(row=6, column=0, columnspan=2, sticky='ew', pady=8)
@@ -1481,8 +1526,8 @@ class ChipView(Workbench, tk.Tk):
             'connection': self.info_row.create_window(0, 24, window=self.connection_frame, anchor='e'),
             'context': self.info_row.create_window(0, 24, window=self.context_info_frame, anchor='e'),
         })
-        self.context_info_frame.bind('<Configure>', lambda event: self._layout_bottom_bar(), add='+')
-        self.connection_frame.bind('<Configure>', lambda event: self._layout_bottom_bar(), add='+')
+        self.context_info_frame.bind('<Configure>', lambda event: self._schedule_bottom_bar_layout(), add='+')
+        self.connection_frame.bind('<Configure>', lambda event: self._schedule_bottom_bar_layout(), add='+')
         self._draw_bottom_bar()
         self.status_label.bind('<Configure>', lambda event: self.status_label.configure(wraplength=max(1, event.width)))
 
@@ -1537,11 +1582,12 @@ class ChipView(Workbench, tk.Tk):
         goto_menu.add_command(label='查找…', command=self.focus_editor_find, accelerator='Ctrl+F')
         tools_menu = tk.Menu(self.menu_bar, tearoff=False)
         tools_menu.add_command(label='轮式底盘 PRBS 辨识', command=lambda: self.show_workspace('wheel_prbs'))
-        tools_menu.add_command(label='检查软件更新', command=self.check_for_updates)
         tools_menu.add_command(label='波形分析与记录…', command=self.show_analysis)
         tools_menu.add_command(label='调试面板…', command=self.show_debug)
         tools_menu.add_command(label='暂停后快照', command=lambda: self.worker.submit('debug_action', 'snapshot'))
         help_menu = tk.Menu(self.menu_bar, tearoff=False)
+        help_menu.add_command(label='检查软件更新', command=self.check_for_updates)
+        help_menu.add_separator()
         help_menu.add_command(label='关于 ChipView…', command=self.show_about)
         self.menu_bar.add_cascade(label='转到', menu=goto_menu)
         self.menu_bar.add_cascade(label='工具', menu=tools_menu)
@@ -1650,6 +1696,7 @@ class ChipView(Workbench, tk.Tk):
                 'theme': self.theme_var.get(), 'accent': self.accent_var.get(),
                 'release_notes_seen': self.release_notes_seen,
                 'editor_font_size': self.editor_default_font_size,
+                'swd_frequency_khz': self.swd_default_frequency_khz,
             }, ensure_ascii=False), encoding='utf-8')
         except OSError as exc:
             self.status_var.set(f'更新记录已打开，但未能保存已读状态：{exc}')
@@ -1657,7 +1704,8 @@ class ChipView(Workbench, tk.Tk):
         window = tk.Toplevel(self)
         window.title('ChipView · 更新记录')
         window.configure(background=self.palette['background'])
-        window.geometry('560x620')
+        window.transient(self)
+        self._center_window(window, 560, 620)
         window.minsize(420, 360)
         window.transient(self)
         if hasattr(self, '_icon'):
@@ -1796,6 +1844,12 @@ class ChipView(Workbench, tk.Tk):
             font_size.grid(row=5, column=1, sticky='w')
             font_size.bind('<FocusOut>', self.change_appearance)
             font_size.bind('<Return>', self.change_appearance)
+            ttk.Label(body, text='默认 SWD 频率 (kHz)').grid(row=6, column=0, sticky='w', padx=(0, 24), pady=8)
+            self.swd_frequency_combo = ttk.Combobox(
+                body, textvariable=self.swd_frequency_var, values=SWD_FREQUENCY_OPTIONS_KHZ,
+                state='readonly', width=12)
+            self.swd_frequency_combo.grid(row=6, column=1, sticky='w')
+            self.swd_frequency_combo.bind('<<ComboboxSelected>>', self.change_appearance)
             ttk.Label(body, text='即时应用并自动保存', style='Muted.TLabel').grid(row=3, column=0, columnspan=2, sticky='w', pady=(16, 0))
         self.show_config('appearance', toggle=toggle)
 
@@ -1806,6 +1860,14 @@ class ChipView(Workbench, tk.Tk):
             font_size = self.editor_font_size
             self.editor_font_size_var.set(str(font_size))
         self.editor_font_size = self.editor_default_font_size = font_size
+        try:
+            frequency = max(10, min(20000, int(self.swd_frequency_var.get())))
+        except (TypeError, ValueError):
+            frequency = self.swd_default_frequency_khz
+        self.swd_default_frequency_khz = frequency
+        self.swd_frequency_var.set(str(frequency))
+        if event is not None and event.widget is getattr(self, 'swd_frequency_combo', None):
+            self.clock_var.set(str(frequency))
         for document in self._editor_documents.values():
             document['text'].configure(font=('Consolas', font_size))
         self._apply_theme()
@@ -1845,7 +1907,15 @@ class ChipView(Workbench, tk.Tk):
                              activebackground=self.palette['hover'], activeforeground=self.palette['text'])
         self._highlight_sidebar()
         self._highlight_workspace()
+        self._agent_activity_icon = make_icon(self, 'agent', self.palette['muted'])
+        self.info_row.itemconfigure(self._bottom_items['agent'], image=self._agent_activity_icon)
         self._draw_bottom_bar()
+        self.quick_connect_button.configure(
+            background=self.palette['background'], activebackground=self.palette['hover'],
+            anchor='center', padx=0, pady=0, highlightthickness=0)
+        self._quick_connection_appearance = None
+        self._set_quick_connection_state(
+            'connected' if self.connected else ('pending' if self._probe_connect_pending else 'disconnected'))
         self._left_layout_icon = make_icon(self, 'explorer', self.palette['muted'], 18)
         self._right_layout_icon = make_icon(self, 'layout', self.palette['muted'], 18)
         self._release_bell_icon = make_bell_icon(
@@ -1872,6 +1942,7 @@ class ChipView(Workbench, tk.Tk):
                 'theme': self.theme_var.get(), 'accent': self.accent_var.get(),
                 'release_notes_seen': self.release_notes_seen,
                 'editor_font_size': self.editor_default_font_size,
+                'swd_frequency_khz': self.swd_default_frequency_khz,
             }, ensure_ascii=False), encoding='utf-8')
         except OSError as exc:
             self.status_var.set(f'个性化设置保存失败：{exc}')
@@ -2525,6 +2596,7 @@ class ChipView(Workbench, tk.Tk):
                 'theme': self.theme_var.get(), 'accent': self.accent_var.get(),
                 'release_notes_seen': self.release_notes_seen,
                 'editor_font_size': self.editor_default_font_size,
+                'swd_frequency_khz': self.swd_default_frequency_khz,
             }, ensure_ascii=False), encoding='utf-8')
         except OSError:
             pass
@@ -3510,6 +3582,24 @@ class ChipView(Workbench, tk.Tk):
                 self.events.put(('error', str(exc)))
         threading.Thread(target=discover, daemon=True).start()
 
+    def toggle_quick_connection(self):
+        if getattr(self, '_quick_disconnect_pending', False):
+            return
+        if self.connected:
+            self.disconnect_probe()
+        else:
+            self.connect_probe(quick=True)
+
+    def _set_quick_connection_state(self, state):
+        colors = {'connected': '#2dbb73', 'pending': self.palette['accent'], 'disconnected': self.palette['muted']}
+        color = colors.get(state, self.palette['muted'])
+        appearance = (state, color)
+        if getattr(self, '_quick_connection_appearance', None) == appearance:
+            return
+        self._quick_connection_icon = make_icon(self, 'connection', color, 18)
+        self.quick_connect_button.configure(image=self._quick_connection_icon)
+        self._quick_connection_appearance = appearance
+
     def choose_pack(self):
         path = filedialog.askopenfilename(parent=self, filetypes=[('CMSIS设备包', '*.pack')])
         if path:
@@ -3526,24 +3616,39 @@ class ChipView(Workbench, tk.Tk):
         if path:
             variable.set(path)
 
-    def connect_probe(self):
+    def connect_probe(self, quick=False):
         if self.flashing or self._probe_connect_pending:
             return
         try:
             self._target_changed()
-            uid = self.probes[self.probe_var.get()]
+            probes = getattr(self, 'probes', {})
+            selected = self.probe_var.get()
+            if not probes or selected not in probes:
+                if quick:
+                    if self._quick_connect_after_probe_refresh:
+                        return
+                    self._quick_connect_after_probe_refresh = True
+                    self.status_var.set('正在搜索 ST-Link / CMSIS-DAP 探针…')
+                    self.refresh_probes()
+                else:
+                    self.status_var.set('尚未发现探针，请检查 ST-Link / CMSIS-DAP 连接后刷新')
+                return
+            uid = probes[selected]
             frequency = int(self.clock_var.get()) * 1000
             if not 10000 <= frequency <= 20000000:
                 raise ValueError('SWD频率范围为10～20000kHz')
             self.worker.submit('request_connect', uid, self.target_var.get().strip(), frequency, self.pack_var.get().strip())
             self._probe_connect_pending = True
+            self._set_quick_connection_state('pending')
             self.connection_var.set('正在连接…')
             self.status_var.set('正在连接探针（保持CPU当前运行状态）')
         except Exception as exc:
             self.status_var.set(str(exc))
 
     def disconnect_probe(self):
-        if not self.flashing and not self._probe_connect_pending:
+        if not self.flashing and not self._probe_connect_pending and not self._quick_disconnect_pending:
+            self._quick_disconnect_pending = True
+            self._set_quick_connection_state('pending')
             self.worker.submit('disconnect')
 
     def load_symbols(self):
@@ -3900,6 +4005,12 @@ class ChipView(Workbench, tk.Tk):
                 self.probe_combo['values'] = list(self.probes)
                 if self.probes and self.probe_var.get() not in self.probes:
                     self.probe_var.set(next(iter(self.probes)))
+                if self._quick_connect_after_probe_refresh:
+                    self._quick_connect_after_probe_refresh = False
+                    if self.probes:
+                        self.connect_probe(quick=True)
+                    else:
+                        self.status_var.set('未发现 ST-Link / CMSIS-DAP 探针，请检查 USB 连接')
             elif kind == 'project_scan':
                 scan_id, root, targets, error, target_index = payload
                 if scan_id == self._project_scan_id:
@@ -3932,6 +4043,7 @@ class ChipView(Workbench, tk.Tk):
             elif kind == 'connected':
                 self._probe_connect_pending = False
                 self.connected = True
+                self._set_quick_connection_state('connected')
                 self.connected_target = payload['target']
                 self.target_var.set(payload['target'])
                 self.pack_var.set(payload.get('pack', self.pack_var.get()))
@@ -3952,6 +4064,8 @@ class ChipView(Workbench, tk.Tk):
                 self.status_var.set(f"已连接{payload['target']} · SWD {payload['frequency']/1000:g}kHz · {payload['flash_label']} · {payload['state']}")
             elif kind == 'disconnected':
                 self.connected = False
+                self._quick_disconnect_pending = False
+                self._set_quick_connection_state('pending' if self._probe_connect_pending else 'disconnected')
                 self.connected_target = ''
                 self.symbols_match = None
                 self._clear_live_values()
@@ -3968,6 +4082,8 @@ class ChipView(Workbench, tk.Tk):
                     self.status_var.set('已断开连接')
             elif kind == 'connect_failed':
                 self._probe_connect_pending = False
+                self._quick_disconnect_pending = False
+                self._set_quick_connection_state('disconnected')
                 self.connection_var.set('未连接')
                 self.status_var.set(f'连接失败：{payload}')
             elif kind == 'sampling':
@@ -4023,6 +4139,8 @@ class ChipView(Workbench, tk.Tk):
                 if self.connected and not self.flashing:
                     self._accept_samples(payload)
             elif kind in ('error', 'status'):
+                if kind == 'error' and self._quick_connect_after_probe_refresh:
+                    self._quick_connect_after_probe_refresh = False
                 if kind == 'error' and self._probe_connect_pending and payload.startswith('连接已断开：'):
                     continue
                 self.status_var.set(payload)
@@ -4252,15 +4370,6 @@ class ChipView(Workbench, tk.Tk):
     def _update_agent_indicator(self):
         broker = getattr(self, 'agent_broker', None)
         connected = bool(broker and time.monotonic() - broker.last_client_activity < 30)
-        color = '#2dbb73' if connected else self.palette['muted']
-        background = self.palette['background']
-        appearance = (color, background, self.palette['hover'])
-        if getattr(self, '_agent_indicator_appearance', None) != appearance:
-            self._agent_activity_icon = make_icon(self, 'agent', color)
-            self.agent_dot.configure(foreground=color, background=background)
-            self.agent_button.configure(image=self._agent_activity_icon, background=background,
-                                        activebackground=appearance[2])
-            self._agent_indicator_appearance = appearance
         state = 'Agent 已连接' if connected else '等待 Agent 接入'
         if hasattr(self, 'agent_status_var'):
             port = f' \u00b7 \u672c\u673a\u7aef\u53e3 {broker.endpoint["port"]}' if broker else ''
