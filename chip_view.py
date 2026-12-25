@@ -37,11 +37,12 @@ from cmake_build import (build_command as cmake_build_command, configure_command
                          find_cmake, run_build as run_cmake_build)
 from memory_view import MemoryView
 from wheel_prbs_window import WheelPrbsWindow
-from github_updater import (GitHubUpdateError, check_latest_release, download_release,
+from update_dialog import UpdateDialog
+from github_updater import (GitHubUpdateError, check_latest_release,
                             is_newer, launch_update_helper)
 
 APP_DIR = Path(__file__).resolve().parent
-APP_VERSION = '2.3.0'
+APP_VERSION = '2.3.1'
 DEFAULT_SWD_FREQUENCY_KHZ = 1000
 SWD_FREQUENCY_OPTIONS_KHZ = ('100', '500', '1000', '2000', '4000', '5000', '10000', '20000')
 EDITOR_DISK_CHECK_MS = 1000
@@ -354,6 +355,7 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
             self.swd_default_frequency_khz = DEFAULT_SWD_FREQUENCY_KHZ
         self.editor_font_size_var = tk.StringVar(value=str(self.editor_default_font_size))
         self.swd_frequency_var = tk.StringVar(value=str(self.swd_default_frequency_khz))
+        self.update_dialog = None
         self.update_checking = False
         self.theme_var = tk.StringVar(value=appearance.get('theme', '深色'))
         self.accent_var = tk.StringVar(value=appearance.get('accent', '蓝色'))
@@ -1632,7 +1634,11 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
         return window
 
     def check_for_updates(self):
-        if self.update_checking:
+        if self.update_dialog:
+            self.update_dialog.deiconify()
+            self.update_dialog.lift()
+            return
+        if self.update_checking or self._closing:
             return
         if not getattr(sys, 'frozen', False):
             messagebox.showinfo('检查更新', '在线更新安装仅在打包版 ChipView 中可用。', parent=self)
@@ -1643,8 +1649,8 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
         def check():
             try:
                 result = (check_latest_release(), '')
-            except GitHubUpdateError as exc:
-                result = (None, str(exc))
+            except Exception as exc:
+                result = (None, str(exc) or type(exc).__name__)
             self.events.put(('update_check_done', result))
 
         threading.Thread(target=check, name='ChipViewUpdateCheck', daemon=True).start()
@@ -1665,37 +1671,10 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
             notes = notes[:1800] + '\n…'
         prompt = f'发现新版本 {release.version}，当前版本为 {APP_VERSION}。\n\n{notes or "此版本没有附带更新说明。"}\n\n现在下载并更新吗？'
         if not messagebox.askyesno('发现 ChipView 更新', prompt, parent=self, default='no'):
+            self.status_var.set('已取消更新')
             return
-        self.status_var.set(f'正在下载 ChipView {release.version}…')
         destination = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ChipView' / 'update' / 'ChipView.exe.new'
-
-        def download():
-            try:
-                path = download_release(release, destination)
-                result = (str(path), '')
-            except (GitHubUpdateError, OSError) as exc:
-                result = ('', str(exc))
-            self.events.put(('update_download_done', (result, release.version)))
-
-        threading.Thread(target=download, name='ChipViewUpdateDownload', daemon=True).start()
-
-    def _handle_update_download(self, payload):
-        (path, error), version = payload
-        if error:
-            self.status_var.set('更新下载失败')
-            messagebox.showerror('更新下载失败', error, parent=self)
-            return
-        self.status_var.set(f'ChipView {version} 下载并校验完成')
-        if not messagebox.askyesno('准备安装更新', '更新文件已校验。现在退出 ChipView 并安装更新吗？',
-                                   parent=self, default='no'):
-            return
-        try:
-            launch_update_helper(path, sys.executable, os.getpid())
-        except GitHubUpdateError as exc:
-            self.status_var.set('无法启动更新辅助程序')
-            messagebox.showerror('无法安装更新', str(exc), parent=self)
-            return
-        self.close()
+        self.update_dialog = UpdateDialog(self, APP_VERSION, release, destination)
 
     def show_about(self):
         messagebox.showinfo('关于 ChipView',
@@ -4079,10 +4058,12 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
                     self._flash_symbol_note = f' · 无法加载 {path.name} 的符号：{issue}'
                 else:
                     self._flash_symbol_note = f' · {path.name} 没有找到匹配的配套符号文件'
-            elif kind == 'update_check_done':
+            elif kind == 'update_check_done' and not self._closing:
                 self._handle_update_check(payload)
-            elif kind == 'update_download_done':
-                self._handle_update_download(payload)
+            elif kind == 'update_progress' and self.update_dialog:
+                self.update_dialog.progress(payload)
+            elif kind == 'update_download_done' and self.update_dialog:
+                self.update_dialog.finish(payload)
             elif kind == 'prbs':
                 if self.connected and not self.flashing and not self.replay_reader:
                     self.wheel_prbs_page.receive(*payload)
@@ -4320,7 +4301,7 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
         except Exception as exc:
             self.status_var.set(f'配置载入失败：{exc}')
 
-    def close(self):
+    def close(self, *, update_path=None):
         if not self.demo and self.connected and (self.wheel_prbs_page.active or self.wheel_prbs_page.pending):
             self.show_workspace('wheel_prbs')
             if not messagebox.askyesno('辨识尚未确认停止','关闭软件不会停止电机。已通过其他方式确认设备安全，仍要退出吗？',parent=self,default='no'):
@@ -4339,6 +4320,15 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
             return
         if not self._closing:
             self.remember_project()
+            if update_path is not None:
+                try:
+                    launch_update_helper(update_path, sys.executable, os.getpid())
+                except (GitHubUpdateError, OSError) as exc:
+                    self.status_var.set('无法启动更新辅助程序')
+                    messagebox.showerror('无法安装更新', str(exc), parent=self)
+                    return
+            elif self.update_dialog and self.update_dialog.running:
+                self.update_dialog.cancel.set()
             self._closing = True
             self.worker.submit('close')
 
