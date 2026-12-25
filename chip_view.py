@@ -628,7 +628,6 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
                     user32.SetWindowPos(hwnd, None, work.left, work.top,
                                         work.right - work.left, work.bottom - work.top,
                                         0x0040 | 0x0010)
-                    self.minsize(*self._restore_minimum_size)
                     self._custom_maximized = True
             else:
                 saved = self._restore_window_rect
@@ -637,6 +636,9 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
                     user32.SetWindowPos(hwnd, None, left, top, right - left, bottom - top,
                                         0x0040 | 0x0010)
                 self._custom_maximized = False
+                minimum = getattr(self, '_restore_minimum_size', None)
+                if minimum is not None:
+                    self.minsize(*minimum)
             self._redraw_window(hwnd)
         else:
             self.state('normal' if self.state() == 'zoomed' else 'zoomed')
