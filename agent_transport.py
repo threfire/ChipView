@@ -1,5 +1,6 @@
 """本机Agent桥接：MCP进程通过回环接口复用GUI的工作线程。"""
 
+from collections import deque
 import json
 import logging
 import os
@@ -25,6 +26,12 @@ class AgentBroker:
     def __init__(self, api, endpoint_path=ENDPOINT_PATH):
         self.api = api
         self.last_client_activity = 0.0
+        self.history = deque(maxlen=40)
+        self.running = {}
+        self.lock = threading.Lock()
+        self.read_only = False
+        self.paused = False
+        self.client_ids = {}
         self.endpoint_path = Path(endpoint_path)
         self.token = secrets.token_urlsafe(32)
         broker = self
@@ -43,12 +50,21 @@ class AgentBroker:
                     if not 0 < length <= 1024 * 1024:
                         raise ValueError('请求大小超限')
                     message = json.loads(self.rfile.read(length))
-                    if message.get('method') != '_ping':
-                        broker.last_client_activity = time.monotonic()
-                    if message.get('method') not in (*TOOL_NAMES, '_ping') or not isinstance(message.get('arguments', {}), dict):
+                    method = message.get('method')
+                    args = message.get('arguments', {})
+                    if method not in (*TOOL_NAMES, '_ping', '_heartbeat') or not isinstance(args, dict):
                         raise ValueError('无效工具请求')
-                    value = ({'pid': os.getpid()} if message['method'] == '_ping' else
-                             broker.api.worker.call(broker.api.execute, message['method'], message.get('arguments', {}), timeout=180))
+                    if method == '_ping':
+                        value = {'pid':os.getpid()}
+                    elif method == '_heartbeat':
+                        with broker.lock:
+                            now = time.monotonic()
+                            broker.client_ids = {k:t for k,t in broker.client_ids.items() if now-t < 30}
+                            broker.client_ids[str(args.get('id',''))[:48]] = now
+                            broker.last_client_activity = now
+                        value = True
+                    else:
+                        value = broker.api.worker.call(broker.invoke, method, args, timeout=180)
                     response = {'result': value}
                 except Exception as exc:
                     LOG.info('Agent请求失败：%s', exc)
@@ -76,6 +92,33 @@ class AgentBroker:
             self.server.server_close()
             raise
         self.thread.start()
+
+    def invoke(self, method, args):
+        key = threading.get_ident()
+        result = '失败'
+        with self.lock:
+            self.running[key] = method
+            self.last_client_activity = time.monotonic()
+        try:
+            if self.paused:
+                raise RuntimeError('Agent 接入已暂停')
+            if self.read_only and (method not in ('status','list_variables','describe_variable',
+                    'read_variables','read_memory','read_registers','call_stack','threads','list_probes','capture')
+                    or args.get('csv_path')):
+                raise RuntimeError('当前 Agent 仅允许只读操作')
+            value = self.api.execute(method,args)
+            result = '完成'
+            return value
+        finally:
+            with self.lock:
+                self.running.pop(key,None)
+                self.last_client_activity = time.monotonic()
+                self.history.appendleft(f"{time.strftime('%H:%M:%S')}  {method}  {result}")
+
+    def snapshot(self):
+        with self.lock:
+            return (next(iter(self.running.values()), ''), tuple(self.history),
+                    sum(time.monotonic()-t < 30 for t in self.client_ids.values()))
 
     def close(self):
         self.server.shutdown()
@@ -142,6 +185,16 @@ def find_service(auto_launch=True):
 class AgentClient:
     def __init__(self):
         self.endpoint = None
+        self.client_id = secrets.token_hex(8)
+        self.heartbeat = None
+
+    def keep_alive(self):
+        while self.endpoint is not None:
+            try:
+                rpc(self.endpoint, '_heartbeat', {'id':self.client_id}, timeout=2)
+            except (OSError, ValueError, RuntimeError, ConnectionError):
+                break
+            time.sleep(10)
 
     def call(self, method, **arguments):
         if self.endpoint is None:
@@ -151,11 +204,15 @@ class AgentClient:
         attempts = 2 if recoverable else 1
         for attempt in range(attempts):
             try:
-                return rpc(self.endpoint, method, arguments)
+                value = rpc(self.endpoint, method, arguments)
+                if method != '_ping' and not (self.heartbeat and self.heartbeat.is_alive()):
+                    self.heartbeat = threading.Thread(target=self.keep_alive,daemon=True)
+                    self.heartbeat.start()
+                return value
             except (OSError, TimeoutError, URLError, RemoteDisconnected, ConnectionError) as exc:
                 self.endpoint = None
                 if attempt + 1 >= attempts:
-                    raise RuntimeError('ChipView???????????????????') from exc
+                    raise RuntimeError('ChipView 连接中断，请重新连接并确认设备状态') from exc
                 self.endpoint = find_service()
 
 def client_configs():

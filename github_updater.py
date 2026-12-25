@@ -177,10 +177,32 @@ try {{
     try {{
         Move-Item -LiteralPath $StagedExe -Destination $CurrentExe
         $started = Start-Process -FilePath $CurrentExe -PassThru
-        Start-Sleep -Seconds 5
-        if ($started.HasExited) {{ throw '新版本启动失败' }}
-        Remove-Item -LiteralPath $BackupExe -Force
+        $deadline = (Get-Date).AddSeconds(60)
+        $ready = $false
+        do {{
+            Start-Sleep -Milliseconds 400
+            $started.Refresh()
+            if ($started.HasExited) {{ throw '新版本启动失败' }}
+            # PyInstaller 单文件版由子进程创建 Tk 主窗口。
+            $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($started.Id)" |
+                Where-Object {{ $_.ExecutablePath -eq $CurrentExe }} | Select-Object -ExpandProperty ProcessId)
+            foreach ($processId in (@($started.Id) + $children)) {{
+                $gui = Get-Process -Id $processId -ErrorAction SilentlyContinue
+                if ($gui -and $gui.MainWindowHandle -ne 0 -and $gui.MainWindowTitle -like 'ChipView*' -and $gui.Responding) {{
+                    $ready = $true
+                }}
+            }}
+        }} until ($ready -or (Get-Date) -gt $deadline)
+        if (!$ready) {{ throw '新版本主窗口未就绪' }}
+        Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
     }} catch {{
+        if ($started -and !$started.HasExited) {{
+            foreach ($childId in $children) {{
+                $child = Get-Process -Id $childId -ErrorAction SilentlyContinue
+                if ($child -and $child.Path -eq $CurrentExe) {{ Stop-Process -InputObject $child -Force }}
+            }}
+            if (!$started.WaitForExit(5000)) {{ $started.Kill(); $started.WaitForExit() }}
+        }}
         if (Test-Path -LiteralPath $CurrentExe) {{ Remove-Item -LiteralPath $CurrentExe -Force }}
         if (Test-Path -LiteralPath $BackupExe) {{ Move-Item -LiteralPath $BackupExe -Destination $CurrentExe }}
         if (Test-Path -LiteralPath $StagedExe) {{ Remove-Item -LiteralPath $StagedExe -Force }}

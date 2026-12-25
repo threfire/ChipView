@@ -23,8 +23,9 @@ from pyocd.flash.file_programmer import FileProgrammer
 from pyocd.target.pack.pack_target import PackTargets
 
 from symbols import SymbolTable, plan_reads
-from analysis_tools import SessionWriter, ThresholdTrigger
-from debug_tools import execute, read_block
+from analysis_tools import ThresholdTrigger
+from runtime_services import CommandQueue, Recording, ReadCycle, TargetMemory
+from debug_tools import execute
 
 LOG = logging.getLogger(__name__)
 FLASH_BASE = 0x08000000
@@ -196,7 +197,10 @@ class DebugWorker(threading.Thread):
     def __init__(self, events):
         super().__init__(daemon=True)
         self.events = events
-        self.commands = queue.Queue()
+        self.commands = CommandQueue()
+        self.capture_epoch = object()
+        self.request_epoch = None
+        self.demo = False
         self.session = None
         self.target_name = ''
         self.variables = []
@@ -217,6 +221,7 @@ class DebugWorker(threading.Thread):
         self._next_connection_check = 0.0
         self.recorder = None
         self.trigger = None
+        self.prbs_stream = None
 
     def set_project(self, root, targets, index):
         self.project_root, self.project_targets, self.selected_target = root, targets, index
@@ -226,7 +231,7 @@ class DebugWorker(threading.Thread):
         if not self.is_alive() or self._closing:
             raise RuntimeError('ChipView后台线程已停止，请重新打开软件')
         future = Future()
-        self.commands.put(('_call', (future, function, args, kwargs)))
+        self.commands.put(('_call', (future, function, args, kwargs, self.capture_epoch)))
         try:
             return future.result(timeout=timeout)
         except TimeoutError:
@@ -234,6 +239,7 @@ class DebugWorker(threading.Thread):
             raise TimeoutError('调试请求超时；已开始的操作可能仍在执行，请查询状态后再操作')
 
     def set_symbols(self, table):
+        self.prbs_stream = None
         self.symbol_table = table
         self.symbols_verified = None
         self._zero_read_reported = False
@@ -253,7 +259,13 @@ class DebugWorker(threading.Thread):
                 ctypes.windll.winmm.timeEndPeriod(1)
         self._sampling = enabled
 
+    def cancel_capture(self):
+        # 正在执行和已排队的采集都作废，之后新请求使用新的标识。
+        self.capture_epoch = object()
+
     def submit(self, command, *args):
+        if command in ('disconnect', 'close') or (command == 'prbs_command' and args[1] == 'stop'):
+            self.cancel_capture()
         self.commands.put((command, args))
 
     def emit(self, kind, payload=None):
@@ -267,23 +279,32 @@ class DebugWorker(threading.Thread):
             session_before = self.session
             try:
                 # 连续采样使用Python高精度sleep，避免Windows队列超时的粗计时粒度。
-                name, args = self.commands.get_nowait() if self.sampling else self.commands.get(timeout=0.05)
+                fast = self.sampling or (self.prbs_stream and self.prbs_stream.next_read - time.perf_counter() < 0.05)
+                name, args = self.commands.get_nowait() if fast else self.commands.get(timeout=0.05)
                 if name == '_call':
-                    future, function, call_args, call_kwargs = args
+                    future, function, call_args, call_kwargs, *epoch = args
                     if future.set_running_or_notify_cancel():
                         try:
+                            self.request_epoch = epoch[0] if epoch else self.capture_epoch
                             future.set_result(function(*call_args, **call_kwargs))
                         except Exception as exc:
                             future.set_exception(exc)
+                        finally:
+                            self.request_epoch = None
                 elif name == 'close':
                     self._closing = True
-                    self.stop_recording()
-                    self.disconnect()
+                    try:
+                        self.stop_recording()
+                    finally:
+                        self.disconnect()
                 else:
                     getattr(self, name)(*args)
             except queue.Empty:
-                if self.sampling:
-                    delay = self.next_sample - time.perf_counter()
+                if fast:
+                    deadline = self.next_sample if self.sampling else self.prbs_stream.next_read
+                    if self.prbs_stream:
+                        deadline = min(deadline, self.prbs_stream.next_read)
+                    delay = deadline - time.perf_counter()
                     if delay > 0:
                         time.sleep(min(delay, 0.002))
             except Exception as exc:
@@ -293,10 +314,14 @@ class DebugWorker(threading.Thread):
                 self.emit('sampling', False)
             if self.session is not session_before:
                 batch.clear()  # 旧探针会话的样本不能在重连后继续发布。
+            cycle = None
+            if self.prbs_stream and self.session and time.perf_counter() >= self.prbs_stream.next_read:
+                cycle = ReadCycle(self.session.target)
+                self.prbs_stream.poll(self, cycle)
             if self.sampling and self.session and time.perf_counter() >= self.next_sample:
                 try:
                     begin = time.perf_counter()
-                    values, count = self.read_variables()
+                    values, count = self.read_variables(cycle) if cycle else self.read_variables()
                     end = time.perf_counter()
                     batch.append((begin, values, count, end - begin))
                     if values and all(value == 0 for value in values.values()):
@@ -324,7 +349,30 @@ class DebugWorker(threading.Thread):
         if batch:
             self.emit('samples', batch)
 
+    def open_demo(self, table):
+        from demo_device import DemoSession
+        if self.session or self.sampling or self.recorder:
+            self.emit('demo_failed', '请先断开设备并停止记录')
+            return
+        self.demo = True
+        self.session = DemoSession()
+        self.target_name = 'demo'
+        self.set_symbols(table)
+        self.symbols_verified = True
+        self.set_watch([])
+        self.emit('demo_ready', table)
+
+    def demo_fault(self, enabled):
+        if self.demo:
+            self.session.target.fault = enabled
+
     def request_connect(self, uid, target, frequency, pack):
+        if getattr(self.prbs_stream,'busy',False):
+            self.emit('connect_failed','请先停止辨识')
+            return
+        if self.demo:
+            self.emit('connect_failed', '请先退出模拟设备')
+            return
         """界面只处理本次连接的最终结果，避免第一次尝试覆盖连接状态。"""
         try:
             self.connect(uid, target, frequency, pack)
@@ -389,6 +437,8 @@ class DebugWorker(threading.Thread):
                                 'state': state})
 
     def _take_session(self):
+        self.demo = False
+        self.prbs_stream = None
         session, self.session = self.session, None
         self.sampling = False
         self.target_name = ''
@@ -447,16 +497,13 @@ class DebugWorker(threading.Thread):
 
     def _record_metadata(self):
         from dataclasses import asdict
-        old = self.recorder.db.execute("SELECT value FROM metadata WHERE key='variables'").fetchone()
-        items = json.loads(old[0]) if old else {}
-        for node in self.variables:
-            items[node.expression] = {'address': node.address, 'type': asdict(node.type),
-                                      'bit_size': node.bit_size, 'bit_shift': node.bit_shift}
-        self.recorder.db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', ('variables', json.dumps(items)))
+        self.recorder.submit((None, {node.expression: {
+            'address': node.address, 'type': asdict(node.type),
+            'bit_size': node.bit_size, 'bit_shift': node.bit_shift} for node in self.variables}))
 
     def start_recording(self, path):
         if self.recorder: raise ValueError('当前正在记录，请先停止记录')
-        self.recorder = SessionWriter(path, {'target': self.target_name, 'symbols': self.symbol_table.path if self.symbol_table else ''})
+        self.recorder = Recording(path, {'target': self.target_name, 'symbols': self.symbol_table.path if self.symbol_table else ''})
         self._record_metadata()
         self.emit('recording', path)
 
@@ -476,7 +523,25 @@ class DebugWorker(threading.Thread):
         self.trigger = None
         self.emit('status', '触发已取消')
 
+    def prbs_command(self, stream, action, values=None):
+        if action == 'detach':
+            if self.prbs_stream is stream:
+                self.prbs_stream = None
+            return
+        try:
+            if action == 'attach':
+                stream.check(self)
+                self.prbs_stream = stream
+            elif self.prbs_stream is stream:
+                stream.command(self, action, values)
+            else:
+                raise ValueError('辨识会话已失效，请重新打开辨识页')
+        except Exception as exc:
+            self.emit('prbs', (stream, [], str(exc)))
+
     def debug_action(self, action, *args):
+        if getattr(self.prbs_stream,'busy',False) and action in ('snapshot','write','write_live','write_ui','memory_write','set_breakpoint','remove_breakpoint','step'):
+            raise ValueError('请先停止辨识再执行此操作')
         try:
             execute(self, action, *args)
         except Exception as exc:
@@ -520,7 +585,7 @@ class DebugWorker(threading.Thread):
         self.sampling = False
         self.emit('sampling', False)
 
-    def read_variables(self):
+    def read_variables(self, cycle=None):
         timestamp = time.perf_counter()
         if self.session is None:
             raise RuntimeError('请先连接探针')
@@ -529,7 +594,7 @@ class DebugWorker(threading.Thread):
         values = {}
         total = 0
         for address, length, members in self._read_plan:
-            data = read_block(self.session.target, address, length)
+            data = (cycle or TargetMemory(self.session.target)).read(address, length)
             total += length
             for variable, offset in members:
                 values[variable.expression] = variable.decode(data[offset:offset + variable.type.size])
@@ -585,6 +650,8 @@ class DebugWorker(threading.Thread):
         self.emit('status', ' · '.join(hints))
 
     def check_symbols(self, filename, report_details=False):
+        if self.demo:
+            raise ValueError('模拟设备不包含 Flash')
         if self.session is None:
             raise RuntimeError('请先连接探针')
         target = self.session.target
@@ -658,6 +725,10 @@ class DebugWorker(threading.Thread):
         self.emit('flash_symbols', (path, table, issue, elf_image is not None))
 
     def control(self, action):
+        if getattr(self.prbs_stream,'busy',False):
+            raise ValueError('请先停止辨识再控制 CPU')
+        if self.demo:
+            raise ValueError('模拟设备不支持 CPU 控制')
         if self.session is None:
             raise RuntimeError('请先连接探针')
         target = self.session.target
@@ -672,9 +743,14 @@ class DebugWorker(threading.Thread):
             target.resume()
         else:
             raise ValueError('未知运行控制')
-        self.emit('status', f'CPU状态：{target.get_state()}')
+        state = str(target.get_state())
+        self.emit('cpu_state',state)
+        self.emit('status', f'CPU状态：{state}')
 
     def flash(self, filename, base, preserve=None, full_erase=False):
+        if self.demo or getattr(self.prbs_stream, 'busy', False):
+            raise RuntimeError('请先退出模拟设备或停止辨识')
+        self.prbs_stream = None
         self.last_flash_error = ''
         self.symbols_verified = None
         if self.session is None:

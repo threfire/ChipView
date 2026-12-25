@@ -23,8 +23,31 @@ jobs:
       - name: Install build dependencies
         run: python -m pip install -r requirements.txt
 
+      - name: Install ARM compiler for isolated test fixtures
+        uses: carlosperate/arm-none-eabi-gcc-action@v1.14.1
+        with:
+          release: '14.3.Rel1'
+
+      - name: Check version, changelog and tests
+        shell: pwsh
+        run: |
+          $expected = $env:GITHUB_REF_NAME.TrimStart('v')
+          if (!(Select-String -Path chip_view.py -SimpleMatch "APP_VERSION = '$expected'")) { throw 'Version mismatch' }
+          if ((Get-Content CHANGELOG.md | Where-Object { $_ -like '## *' } | Select-Object -First 1) -ne "## $expected") { throw 'Missing changelog' }
+          python -B -m unittest discover -v
+
       - name: Build ChipView
         run: python -m PyInstaller --clean --noconfirm --distpath dist ChipView.spec
+
+      - name: Verify packaged UI and device resources
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'chipview-report.json'
+          $exe = Get-Item dist/ChipView.exe
+          if ("v$($exe.VersionInfo.FileVersion)" -ne $env:GITHUB_REF_NAME) { throw 'EXE version mismatch' }
+          $process = Start-Process -FilePath $exe.FullName -ArgumentList '--diagnose', ('"' + $report + '"') -PassThru -WindowStyle Hidden
+          if (!$process.WaitForExit(90000)) { throw 'Packaged startup timeout' }
+          if (!(Get-Content $report -Raw | ConvertFrom-Json).ok) { throw 'Packaged self-test failed' }
 
       - name: Create SHA-256 file
         shell: pwsh

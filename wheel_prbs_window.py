@@ -1,5 +1,11 @@
 """Dedicated live window for the wheel PRBS identification state."""
 import csv
+import math
+from collections import deque
+from itertools import islice
+import time
+from debug_tools import verify_symbols
+from runtime_services import TargetMemory
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -12,144 +18,404 @@ FIELDS = ('compiled_enabled', 'start_request', 'stop_request', 'wheel_select', '
           'left_angle_rad', 'right_angle_rad')
 
 
+PARAMS = ('wheel_select', 'amplitude_current', 'max_current', 'chip_period_ms', 'ramp_ms', 'duration_ms')
+
+
+def validate(values):
+    w, a, m, p, r, d = (values[k] for k in PARAMS)
+    if (w not in (0, 1) or not 0 < a <= m <= 16384 or not 2 <= p <= 65535
+            or not 0 <= r <= 65535 or not 2*r < d <= 0xffffffff):
+        raise ValueError('参数无效，请检查轮选择、幅值、上限、周期和持续时间。')
+
+
+class PrbsStream:
+    """由探针线程独立读取，不替换监视页的采样列表。"""
+    def __init__(self, table):
+        self.table = table
+        root = table.variables.get('wheel_prbs_id') if table else None
+        if root is None:
+            raise ValueError('未找到 wheel_prbs_id，请加载对应的 AXF/ELF。')
+        self.nodes = {n.expression.rsplit('.', 1)[-1]: n for n in table.scalar_leaves(root, limit=64)}
+        missing = set(FIELDS) - self.nodes.keys()
+        if missing:
+            raise ValueError('结构体缺少 ' + ', '.join(sorted(missing)))
+        self.base = root.address
+        self.size = root.type.size
+        if not 0 < self.size <= 256 or any(
+                n.bit_size or not self.base <= n.address < n.address+n.type.size <= self.base+self.size
+                for n in self.nodes.values()):
+            raise ValueError('无法确认辨识结构体布局')
+        self.next_read = self.last_publish = 0
+        self.batch = []
+        self.session = None
+        self.busy = False
+        self.motor_status = '六路反馈标志不可用'
+        self.motor_flags = []
+        self.next_motor = 0
+        if 'error_list' in table.variables:
+            try:
+                flags = [table.resolve(f'error_list[{i}].error_exist') for i in range(1,7)]
+                if flags[-1].address-flags[0].address in range(1,512) and all(n.scalar for n in flags):
+                    self.motor_flags = flags
+            except (ValueError, KeyError, IndexError):
+                pass
+
+    def check(self, worker):
+        if not worker.session or worker.symbol_table is not self.table:
+            raise ValueError('连接或符号已变更')
+        if self.session is not None and self.session is not worker.session:
+            raise ValueError('探针会话已变更')
+        verify_symbols(worker)
+        self.session = worker.session
+
+    def read(self, cycle=None):
+        data = (cycle or TargetMemory(self.session.target)).read(self.base, self.size)
+        row = {}
+        for key in FIELDS:
+            n = self.nodes[key]
+            offset = n.address - self.base
+            row[key] = n.decode(data[offset:offset+n.type.size])
+        return row
+
+    def poll(self, worker, cycle=None):
+        now = time.perf_counter()
+        try:
+            self.check(worker)
+            row = self.read(cycle)
+        except Exception as exc:
+            self.batch.clear()
+            worker.emit('prbs', (self, [], str(exc)))
+            self.next_read = now + 1
+            return
+        if getattr(worker,'demo',False):
+            self.motor_status = '模拟反馈故障' if worker.session.target.fault else '模拟设备 · 反馈正常'
+        elif self.motor_flags and now >= self.next_motor:
+            self.next_motor = now + .5
+            try:
+                base = self.motor_flags[0].address
+                end = self.motor_flags[-1]
+                raw = TargetMemory(self.session.target).read(base,end.address+end.type.size-base)
+                flags = [n.decode(raw[n.address-base:n.address-base+n.type.size]) for n in self.motor_flags]
+                self.motor_status = '电机故障标志 ' + ' '.join(str(i+1) for i,v in enumerate(flags) if v) if any(flags) else '六路故障标志均为 0'
+            except Exception:
+                self.motor_status = '电机故障标志读取失败'
+        self.batch.append((now, row))
+        busy = row['status'] == 1 or row['start_request'] or row['stop_request']
+        self.busy = bool(busy)
+        self.next_read = now + (0.001 if busy else 0.25)
+        if not busy or now - self.last_publish >= 0.04:
+            worker.emit('prbs', (self, self.batch, None))
+            self.batch = []
+            self.last_publish = now
+
+    def command(self, worker, action, values):
+        self.check(worker)
+        target = self.session.target
+        request = {'start': 'start_request', 'stop': 'stop_request'}[action]
+        writes = {}
+        if action == 'start':
+            validate(values)
+            self.check_idle()
+            writes = {key: values[key] for key in PARAMS}
+        writes[request] = 1
+        encoded = []
+        for key, value in writes.items():
+            node = self.nodes[key]
+            size = node.type.size
+            end = node.address + size
+            ram = any(getattr(r, 'is_ram', False) and r.start <= node.address and end <= r.end+1
+                      for r in target.memory_map)
+            axi = worker.target_name.startswith('stm32h723') and 0x24000000 <= node.address and end <= 0x24050000
+            if not (ram or axi) or node.type.kind not in ('int', 'bool', 'enum') or (key == request and size != 1):
+                raise ValueError(f'{key} 地址或类型不支持运行中写入')
+            encoded.append((node.address, value.to_bytes(size, 'little', signed=node.type.signed)))
+        memory = TargetMemory(target)
+        for address, data in encoded[:-1]:
+            memory.write(address, data)
+        if action == 'start':
+            row = self.check_idle()
+            for key in PARAMS:
+                if row[key] != values[key]:
+                    raise ValueError(f'{key} 读回为 {row[key]}，与设定值 {values[key]} 不符，已取消启动')
+        # 请求位由固件消费后立即清零，实际结果依据 status 判断。
+        self.batch.clear()
+        self.busy = True
+        memory.write(*encoded[-1])
+        self.next_read = self.last_publish = 0
+
+    def check_idle(self):
+        row = self.read()
+        if (row['compiled_enabled'] != 1 or row['status'] not in (0, 2, 3, 4, 5)
+                or row['start_request'] or row['stop_request']):
+            raise ValueError('固件未就绪或已有请求，取消本次启动')
+        return row
+
+
 class WheelPrbsWindow(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=10)
         self.app = app
-        self.nodes = {}
-        self.records = []
-        self.last_sample_index = len(app.samples)
+        self.stream = None
+        self.ready = False
+        self.pending = None
+        self.initialized = False
+        self.error = None
+        self.records = deque(maxlen=200000)
+        self.overwritten = 0
+        self.recording = False
         self.active = False
         self.vars = {name: tk.StringVar() for name in FIELDS}
         self.hz = tk.StringVar(value='采样频率 -- Hz')
         self._build()
-        self.after(50, self._refresh)
-        self._load_fields()
+        self.start_btn.config(state='disabled')
+        self._refresh()
 
     def activate(self):
-        if self.app.symbols and not self.nodes:
-            self._load_fields()
+        self.sync()
 
-    def _build(self):
-        body = ttk.Frame(self)
-        body.pack(fill='both', expand=True)
-        ttk.Label(body, text='轮式底盘 PRBS 辨识', font=('', 15, 'bold')).pack(anchor='w')
-        self.notice = ttk.Label(body, text='正在识别 wheel_prbs_id 结构体…')
-        self.notice.pack(anchor='w', pady=(3, 8))
-        params = ttk.LabelFrame(body, text='辨识参数', padding=8)
-        params.pack(fill='x')
-        self._entry(params, 'wheel_select', '选择轮 (0 左 / 1 右)', 0, 0)
-        self._entry(params, 'amplitude_current', 'PRBS 幅值', 0, 2)
-        self._entry(params, 'max_current', '电流上限 (≤16384)', 1, 0)
-        self._entry(params, 'chip_period_ms', '码元周期 (ms)', 1, 2)
-        self._entry(params, 'ramp_ms', '起停斜坡 (ms)', 2, 0)
-        self._entry(params, 'duration_ms', '持续时间 (ms)', 2, 2)
-        actions = ttk.Frame(body); actions.pack(fill='x', pady=7)
-        self.start_btn = ttk.Button(actions, text='明确确认并启动', command=self.start); self.start_btn.pack(side='left')
-        self.stop_btn = ttk.Button(actions, text='停止辨识', command=self.stop, state='disabled'); self.stop_btn.pack(side='left', padx=6)
-        ttk.Button(actions, text='导出采样 CSV', command=self.export).pack(side='left', padx=6)
-        ttk.Label(actions, textvariable=self.hz).pack(side='right')
-        status = ttk.LabelFrame(body, text='状态与实时量', padding=6); status.pack(fill='x')
-        show = ('status', 'elapsed_ms', 'sample_count', 'prbs_sign', 'commanded_current',
-                'left_feedback_current', 'right_feedback_current', 'left_speed_rpm', 'right_speed_rpm',
-                'left_angle_rad', 'right_angle_rad')
-        for i, key in enumerate(show):
-            ttk.Label(status, text=key).grid(row=i//4, column=(i%4)*2, sticky='w', padx=4)
-            ttk.Label(status, textvariable=self.vars[key], width=15).grid(row=i//4, column=(i%4)*2+1, sticky='w')
-        chart = ttk.LabelFrame(body, text='输入与所选轮反馈曲线', padding=5); chart.pack(fill='both', expand=True, pady=(8, 0))
-        self.canvas = tk.Canvas(chart, background='#101923', highlightthickness=0, height=280)
-        self.canvas.pack(fill='both', expand=True)
-        self.canvas.bind('<Configure>', lambda _e: self._draw())
+    def reset(self):
+        if self.stream:
+            self.app.worker.submit('prbs_command', self.stream, 'detach')
+        self.stream = None
+        self.ready = self.active = self.initialized = self.recording = False
+        self.pending = self.error = None
+        self.start_btn.config(state='disabled')
+        self.stop_btn.config(state='disabled')
+        for var in self.vars.values():
+            var.set('')
+        self.hz.set('采样频率 -- Hz')
+        self.wheel_box.set('')
+        self.progress.configure(value=0)
+        self.elapsed.configure(text='等待辨识')
+        self.motor_note.configure(text='电机反馈待核验')
+        for var in self.metrics:
+            var.set('—')
+        self.notice.config(text='等待连接和匹配的固件符号')
+        self._draw()
 
-    def _entry(self, parent, key, label, row, col):
-        ttk.Label(parent, text=label).grid(row=row, column=col, sticky='w', padx=(3, 6), pady=3)
-        ttk.Entry(parent, textvariable=self.vars[key], width=14).grid(row=row, column=col+1, sticky='w', padx=(0, 16))
-
-    def _load_fields(self):
-        table = self.app.symbols
-        root = table.variables.get('wheel_prbs_id') if table else None
-        if root is None:
-            self.notice.config(text='未找到 wheel_prbs_id 符号。请加载与当前固件匹配的 AXF/ELF。')
-            self.start_btn.config(state='disabled'); return
-        self.nodes = {node.expression.rsplit('.', 1)[-1]: node for node in table.scalar_leaves(root, limit=64)}
-        missing = [key for key in FIELDS if key not in self.nodes]
-        if missing:
-            self.notice.config(text='结构体字段不完整，缺少 ' + ', '.join(missing))
-            self.start_btn.config(state='disabled'); return
-        self.app.worker.submit('set_watch', list(self.nodes.values()))
-        if self.app.connected:
-            self.app.worker.submit('read_once')
-        self.notice.config(text='已识别 wheel_prbs_id。启动前会再次核验参数，且只在点击确认后写入启动请求。')
+    def sync(self):
+        app = self.app
+        visible = app.active_workspace == 'wheel_prbs'
+        available = app.connected and not app.flashing and not app.replay_reader
+        if self.stream and (self.stream.table is not app.symbols or not available
+                            or not (visible or self.active or self.pending)):
+            self.reset()
+        if not visible or self.stream:
+            return
+        if not available:
+            self.notice.config(text='请连接探针，等待烧录结束并退出回放。')
+            return
+        if app.symbols_match is False:
+            self.notice.config(text='符号与芯片固件不匹配，请重新加载。')
+            return
+        try:
+            self.stream = PrbsStream(app.symbols)
+        except ValueError as exc:
+            self.notice.config(text=str(exc))
+            return
+        self.notice.config(text='等待固件核对和首次读取…')
+        app.worker.submit('prbs_command', self.stream, 'attach')
 
     def _refresh(self):
-        if not self.winfo_exists(): return
-        samples = list(self.app.samples)
-        if self.nodes and samples:
-            # App samples contain elapsed-from-origin time and decoded symbol expressions.
-            for timestamp, values in samples[max(0, self.last_sample_index):]:
-                row = {field: values.get(self.nodes[field].expression) for field in FIELDS if field in self.nodes}
-                if row.get('compiled_enabled') is not None:
-                    self.records.append((timestamp, row))
-            self.last_sample_index = len(samples)
-            latest = samples[-1][1]
-            for key, node in self.nodes.items():
-                if node.expression in latest: self.vars[key].set(str(latest[node.expression]))
-            status = latest.get(self.nodes['status'].expression)
-            if status is not None:
-                self.vars['status'].set(STATUS.get(int(status), f'未知 ({status})'))
-                if int(status) in (2, 3, 4, 5):
-                    self.active = False
-                    self.stop_btn.config(state='disabled')
-            if len(samples) > 1:
-                times = [s[0] for s in samples[-200:]]
-                span = times[-1] - times[0]
-                self.hz.set(f'ChipView 实测 {((len(times)-1)/span if span > 0 else 0):.1f} Hz')
-            self._draw()
-        try:
-            enabled = int(float(self.vars['compiled_enabled'].get() or 0))
-            self.start_btn.config(state='normal' if enabled == 1 and not self.active else 'disabled')
-            if enabled == 0: self.notice.config(text='功能未编译启用 (compiled_enabled=0)，启动控件已禁用。')
-        except ValueError: pass
-        self.after(50, self._refresh)
+        self.sync()
+        self.after(200, self._refresh)
 
-    def _write(self, key, value):
-        self.app.worker.submit('debug_action', 'write_live', self.nodes[key], str(value))
+    def _build(self):
+        header = ttk.Frame(self)
+        header.pack(fill='x',pady=(0,6))
+        ttk.Label(header,text='轮式底盘 PRBS 辨识',font=('Microsoft YaHei UI',14,'bold')).pack(side='left')
+        ttk.Label(header,textvariable=self.hz,style='Muted.TLabel').pack(side='right')
+        self.notice = ttk.Label(self,text='等待固件核验',wraplength=640)
+        self.notice.pack(fill='x',pady=(0,10))
+        self.bind('<Configure>',lambda e:self.notice.configure(wraplength=max(230,e.width-25)))
+        body = ttk.Frame(self)
+        body.pack(fill='both',expand=True)
+        params = ttk.Frame(body, padding=(0,0,14,0))
+        params.pack(side='left',fill='y')
+        self.inputs = {}
+        self.wheel_box = ttk.Combobox(params,values=('左轮','右轮'),state='readonly',width=9)
+        self.wheel_box.bind('<<ComboboxSelected>>',lambda _:self.vars['wheel_select'].set(str(self.wheel_box.current())))
+        for i,(key,label) in enumerate(zip(PARAMS,('选择电机','激励幅值','电流上限','码元 / ms','斜坡 / ms','时长 / ms'))):
+            ttk.Label(params,text=label).grid(row=i,column=0,sticky='w',padx=(0,8),pady=5)
+            box = self.wheel_box if not i else ttk.Entry(params,textvariable=self.vars[key],width=10)
+            box.grid(row=i,column=1,sticky='ew',pady=4)
+            self.inputs[key] = box
+        ttk.Label(params,text='电流单位为 CAN 指令值\n幅值 ≤ 上限 ≤ 16384',style='Muted.TLabel').grid(
+            row=6,column=0,columnspan=2,pady=8,sticky='w')
+        self.start_btn = ttk.Button(params,text='确认并启动',style='Accent.TButton',command=self.start)
+        self.stop_btn = ttk.Button(params,text='停止辨识',style='Stop.TButton',command=self.stop,state='disabled')
+        self.export_btn = ttk.Button(params,text='导出采样 CSV',command=self.export)
+        for i,button in enumerate((self.start_btn,self.stop_btn,self.export_btn),7):
+            button.grid(row=i,column=0,columnspan=2,sticky='ew',pady=3)
+        self.motor_note = ttk.Label(params,text='电机反馈待核验',style='Muted.TLabel',wraplength=170)
+        self.motor_note.grid(row=10,column=0,columnspan=2,pady=8,sticky='w')
+        signals = ttk.Frame(body)
+        signals.pack(side='right',fill='both',expand=True)
+        metrics = ttk.Frame(signals)
+        metrics.pack(fill='x',pady=(0,8))
+        self.metrics = []
+        for i,label in enumerate(('指令电流','反馈电流','转速 / RPM','角度 / rad')):
+            metrics.columnconfigure(i,weight=1,uniform='metrics')
+            ttk.Label(metrics,text=label,style='Muted.TLabel').grid(row=0,column=i,sticky='w')
+            var = tk.StringVar(value='—')
+            self.metrics.append(var)
+            ttk.Label(metrics,textvariable=var,font=('Consolas',13,'bold'),width=1).grid(row=1,column=i,sticky='ew')
+        self.progress = ttk.Progressbar(signals,maximum=100)
+        self.progress.pack(side='bottom',fill='x',pady=6)
+        self.elapsed = ttk.Label(signals,text='等待辨识',style='Muted.TLabel')
+        self.elapsed.pack(side='bottom',fill='x')
+        self.canvas = tk.Canvas(signals,highlightthickness=0,height=240,width=230)
+        self.canvas.pack(fill='both',expand=True,pady=(0,8))
+        self.canvas.bind('<Configure>',lambda _:self._draw())
+
+    def update_metrics(self, row):
+        side = 'right' if row['wheel_select'] else 'left'
+        for var,key in zip(self.metrics,('commanded_current',side+'_feedback_current',side+'_speed_rpm',side+'_angle_rad')):
+            var.set(f'{row[key]:.5g}')
+        ms = row['elapsed_ms']
+        duration = row['duration_ms']
+        self.progress.configure(value=min(100,100*ms/max(1,duration)))
+        summary = f"{STATUS.get(row['status'],'未知')}   {ms/1000:.2f} / {duration/1000:g} s    {row['sample_count']} 次"
+        if self.overwritten:
+            summary += f'   已覆盖 {self.overwritten} 帧'
+        self.elapsed.configure(text=summary)
+        self.motor_note.configure(text=self.stream.motor_status)
+        for key,box in self.inputs.items():
+            state = 'disabled' if self.active or self.pending else 'readonly' if key=='wheel_select' else 'normal'
+            box.configure(state=state)
+        self.export_btn.configure(state='disabled' if self.active or self.pending else 'normal')
+
+    def receive(self, stream, batch, error):
+        if stream is not self.stream:
+            return
+        if error:
+            self.ready = False
+            self.start_btn.config(state='disabled')
+            if self.pending:
+                self.error = error
+                self.pending = None
+            self.notice.config(text=f'辨识操作异常：{error}')
+            return
+        now, row = batch[-1]
+        if self.pending and now < self.sent:
+            return
+        for key, value in row.items():
+            if key not in PARAMS or not self.initialized:
+                self.vars[key].set(str(value))
+        if not self.initialized and row['wheel_select'] in (0,1):
+            self.wheel_box.current(row['wheel_select'])
+        self.initialized = True
+        status = row['status']
+        self.vars['status'].set(STATUS.get(status, f'未知 ({status})'))
+        busy = bool(row['start_request'] or row['stop_request'])
+        self.active = status == 1 or busy
+        if self.active or self.pending or any(r['status'] == 1 for _, r in batch) or self.recording:
+            if not self.records:
+                self.origin = batch[0][0]
+            self.overwritten += max(0,len(self.records)+len(batch)-self.records.maxlen)
+            self.records.extend((t-self.origin, r) for t, r in batch)
+            self.recording = self.active
+            times = list(islice(reversed(self.records),200))[::-1]
+            span = times[-1][0] - times[0][0]
+            if span > 0:
+                self.hz.set(f'ChipView 实测 {(len(times)-1)/span:.1f} Hz')
+            self._draw()
+        if self.pending and not busy and (status != 0 if self.pending == 'start' else status != 1):
+            self.pending = None
+        if self.pending and now-self.sent > 1:
+            self.error = '启动未获确认，请检查底盘任务' if self.pending == 'start' else '停止未获确认，请检查设备'
+            self.pending = None
+        self.update_metrics(row)
+        enabled = row['compiled_enabled']
+        self.ready = enabled == 1 and not self.pending and not busy and status in (0, 2, 3, 4, 5)
+        self.start_btn.config(state='normal' if self.ready else 'disabled')
+        self.stop_btn.config(state='normal' if self.active or self.pending else 'disabled')
+        detail = STATUS.get(status, '未知状态')
+        if enabled == 0:
+            detail = '固件未编译启用辨识'
+        elif enabled != 1:
+            detail = '编译标志异常'
+        elif self.error:
+            detail = self.error
+        elif self.pending:
+            detail = '等待固件确认启动' if self.pending == 'start' else '等待固件确认停止'
+        elif status == 4:
+            detail = '电机反馈故障，请检查六路电机的 toe_is_error 标志'
+        elif status == 1 and not row['commanded_current']:
+            detail = '运行中，当前指令电流为 0'
+        self.notice.config(text=f"{detail}  ·  compiled_enabled={enabled}  status={status}  "
+                                f"start_request={row['start_request']}  stop_request={row['stop_request']}")
 
     def start(self):
         try:
-            values = {k: int(self.vars[k].get(), 0) for k in ('wheel_select','amplitude_current','max_current','chip_period_ms','ramp_ms','duration_ms')}
-            w, a, m, p, r, d = (values[k] for k in ('wheel_select','amplitude_current','max_current','chip_period_ms','ramp_ms','duration_ms'))
-            if int(float(self.vars['compiled_enabled'].get())) != 1: raise ValueError('辨識功能未編譯啟用。')
-            if w not in (0,1) or not 0 < a <= m <= 16384 or p < 2 or r < 0 or d <= 2*r: raise ValueError('参数无效，请检查轮选择、幅值、上限、周期和持续时间。')
+            stream = self.stream
+            if not self.ready:
+                return
+            values = {k: int(self.vars[k].get(), 0) for k in PARAMS}
+            validate(values)
+            w, a, m, p, r, d = (values[k] for k in PARAMS)
         except ValueError as exc:
             messagebox.showerror('参数无效', str(exc), parent=self); return
         wheel = '左轮' if w == 0 else '右轮'
         prompt = f'即将启动 {wheel} PRBS 辨识\n幅值 {a}，上限 {m}\n码元周期 {p} ms，起停斜坡 {r} ms，持续时间 {d} ms\n运行期间另一轮和四个腿关节输出零。确认启动？'
         if not messagebox.askyesno('启动前确认', prompt, parent=self, default='no'): return
-        for key, value in values.items(): self._write(key, value)
-        self._write('start_request', 1)
-        self.active = True; self.start_btn.config(state='disabled'); self.stop_btn.config(state='normal')
-        self.app.worker.submit('start_sampling', 1000.0)
+        if stream is not self.stream or not self.ready:
+            return
+        self.records.clear()
+        self.overwritten = 0
+        self._request('start', values)
+
+    def _request(self, action, values=None):
+        self.pending = action
+        self.error = None
+        self.sent = time.perf_counter()
+        self.ready = False
+        self.start_btn.config(state='disabled')
+        self.stop_btn.config(state='normal')
+        self.app.worker.submit('prbs_command', self.stream, action, values)
 
     def stop(self):
-        if self.nodes: self._write('stop_request', 1)
-        self.stop_btn.config(state='disabled')
+        if self.stream:
+            self._request('stop')
 
     def _draw(self):
-        if not hasattr(self, 'canvas') or not self.nodes: return
-        c=self.canvas; c.delete('all'); w=max(100,c.winfo_width()); h=max(100,c.winfo_height()); pad=30
-        c.create_line(pad,pad,pad,h-pad,fill='#536575'); c.create_line(pad,h-pad,w-pad,h-pad,fill='#536575')
-        rows=self.records[-500:]
-        if len(rows)<2: return
-        wheel=int(float(self.vars['wheel_select'].get() or 0)); speed='left_speed_rpm' if wheel==0 else 'right_speed_rpm'; angle='left_angle_rad' if wheel==0 else 'right_angle_rad'
-        for key,color in [('commanded_current','#ffb454'),(speed,'#4dd0e1'),(angle,'#a78bfa')]:
-            vals=[(t,row.get(key)) for t,row in rows if isinstance(row.get(key),(int,float))]
-            if len(vals)<2: continue
-            lo=min(v for _,v in vals); hi=max(v for _,v in vals); span=max(1e-9,hi-lo); t0=vals[0][0]; dt=max(1e-9, vals[-1][0]-t0)
-            pts=[]
-            for t,v in vals: pts.extend((pad+(w-2*pad)*(t-t0)/dt, h-pad-(h-2*pad)*(v-lo)/span))
-            c.create_line(*pts, fill=color, width=1.5)
-            c.create_text(w-100, 12+18*[ 'commanded_current','left_speed_rpm','right_speed_rpm','left_angle_rad','right_angle_rad'].index(key), text=key, fill=color, anchor='w')
+        c = self.canvas
+        p = getattr(self.app,'palette',dict(editor='#181818',border='#333333',muted='#aaaaaa',text='#eeeeee'))
+        c.configure(background=p['editor'])
+        c.delete('all')
+        w,h = c.winfo_width(),c.winfo_height()
+        if w < 180 or h < 130:
+            return
+        rows = list(islice(reversed(self.records),1600))[::-1] if self.initialized else []
+        side = 'right' if rows and rows[-1][1]['wheel_select'] else 'left'
+        for lane,channels in enumerate(((('commanded_current','指令','#e69738'),(side+'_feedback_current','反馈','#22b893')),
+                                         ((side+'_speed_rpm','转速 / RPM','#459bed'),))):
+            top,bottom = h*lane/2+28,h*(lane+1)/2-19
+            x0,x1 = 62,w-14
+            values = [r[k] for _,r in rows for k,_,_ in channels]
+            limit = max(1,max(map(abs,values),default=1))
+            for n in range(5):
+                y = top+(bottom-top)*n/4
+                x = x0+(x1-x0)*n/4
+                c.create_line(x0,y,x1,y,fill=p['border'])
+                c.create_line(x,top,x,bottom,fill=p['border'])
+                if n%2==0:
+                    c.create_text(x0-6,y,text=f'{limit*(1-n/2):.4g}',fill=p['muted'],anchor='e')
+                if rows and lane and n%2==0:
+                    t = rows[0][0]+(rows[-1][0]-rows[0][0])*n/4
+                    c.create_text(x,bottom+9,text=f'{t:.2f}s',anchor='e' if n==4 else 'center',fill=p['muted'])
+            for i,(key,label,color) in enumerate(channels):
+                c.create_text(x0+i*78,top-15,text='━ '+label,fill=color,anchor='w')
+                if len(rows)<2:
+                    continue
+                t0 = rows[0][0]
+                span = max(1e-8,rows[-1][0]-t0)
+                coords = []
+                for t,row in rows:
+                    coords.extend((x0+(x1-x0)*(t-t0)/span,(top+bottom)/2-row[key]*(bottom-top)/(2*limit)))
+                c.create_line(*coords,fill=color,width=1.5)
+            if not rows:
+                c.create_text((x0+x1)/2,(top+bottom)/2,text='等待采样',fill=p['muted'])
 
     def export(self):
         if not self.records: messagebox.showinfo('导出采样', '暂无采样记录。', parent=self); return

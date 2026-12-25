@@ -14,7 +14,7 @@ from debug_tools import call_stack, snapshot, write_variable, threads
 from symbols import SymbolTable, TypeInfo, Variable, manual_variable
 from test_agent import MemoryTarget
 
-AXF = Path(__file__).resolve().parents[1] / 'MDK-ARM/Odom/Odom.axf'
+from firmware_fixture import AXF
 
 
 class AnalysisTest(unittest.TestCase):
@@ -209,6 +209,7 @@ class DebugTest(unittest.TestCase):
                                 read_memory_block8=lambda address,size:[(b'worker\0'[a-name_address] if 0<=a-name_address<7 else 0) for a in range(address,address+size)])
         core=SimpleNamespace(elf=ELFBinaryFile(str(AXF)),session=SimpleNamespace(subscribe=lambda *a:None),
                              get_target_context=lambda:context,run_token=1,has_fpu=False,supported_security_states=())
+        self.addCleanup(core.elf.close)
         context.core = core
         self.target.selected_core=core;self.target.state='HALTED'
         first=threads(self.worker); second=threads(self.worker)

@@ -28,6 +28,9 @@ from project import cmake_artifacts, scan_project
 from sidebar_icons import (make_bell_icon, make_file_icon, make_icon, make_icon_opacity,
                            make_tree_chevron_icon, make_tree_file_icon)
 from workbench import Workbench
+from workspace_ui import WorkspaceUI
+from shell_components import ShellComponents, THEME, LIGHT_THEME, ACCENTS, DARK_ACCENTS
+from runtime_services import DisplayQueue
 from analysis_tools import MAX_WATCH
 from mdk5_build import build_command, build_status, find_uv4, run_build as run_mdk_build
 from cmake_build import (build_command as cmake_build_command, configure_command as cmake_configure_command,
@@ -38,7 +41,7 @@ from github_updater import (GitHubUpdateError, check_latest_release, download_re
                             is_newer, launch_update_helper)
 
 APP_DIR = Path(__file__).resolve().parent
-APP_VERSION = '2.2.41'
+APP_VERSION = '2.3.0'
 DEFAULT_SWD_FREQUENCY_KHZ = 1000
 SWD_FREQUENCY_OPTIONS_KHZ = ('100', '500', '1000', '2000', '4000', '5000', '10000', '20000')
 EDITOR_DISK_CHECK_MS = 1000
@@ -94,14 +97,6 @@ EDITOR_DISK_WARNINGS = {
 }
 COLORS = ['#36d9b6', '#72b8ff', '#f7cc67', '#f08ac6', '#ad9cff', '#ff9975', '#a8dd70', '#89dfe0']
 APP_ID = 'ChipView.BlueWave.3'
-THEME = {'background': '#1e1e1e', 'panel': '#252526', 'editor': '#1e1e1e',
-         'border': '#333333', 'text': '#cccccc', 'muted': '#858585',
-         'accent': '#0078d4', 'hover': '#2a2d2e', 'selection': '#264f78'}
-LIGHT_THEME = {'background': '#fafbfc', 'panel': '#fafbfc', 'editor': '#fafbfc',
-               'border': '#e5e5e5', 'text': '#3b3b3b', 'muted': '#616161',
-               'accent': '#0078d4', 'hover': '#e8e8e8', 'selection': '#add6ff'}
-ACCENTS = {'蓝色': '#0078d4', '青色': '#008272', '紫色': '#7b61a8'}
-DARK_ACCENTS = {'蓝色': '#3794ff', '青色': '#4ec9b0', '紫色': '#b180d7'}
 APPEARANCE_PATH = Path.home() / 'AppData/Local/ChipView/appearance.json'
 EDITOR_KEYWORDS = ('auto break case char const continue default do double else enum extern float for if int long '
                    'register return short signed sizeof static struct switch typedef union unsigned void volatile while '
@@ -336,7 +331,7 @@ class DocumentStack(ttk.Frame):
                 self.event_generate('<<NotebookTabChanged>>')
 
 
-class ChipView(Workbench, tk.Tk):
+class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
     def __init__(self, enable_agent=True):
         if sys.platform == 'win32':
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
@@ -376,7 +371,7 @@ class ChipView(Workbench, tk.Tk):
         if sys.platform == 'win32' and (APP_DIR / 'assets/chipview.ico').exists():
             self.iconbitmap(default=str(APP_DIR / 'assets/chipview.ico'))
             self.iconbitmap(str(APP_DIR / 'assets/chipview.ico'))
-        self.events = queue.SimpleQueue()
+        self.events = DisplayQueue()
         self.worker = DebugWorker(self.events)
         self.worker.start()
         self.symbols = None
@@ -394,6 +389,7 @@ class ChipView(Workbench, tk.Tk):
         self.wave = deque(maxlen=100000)
         self.origin = None
         self.last_values = {}
+        self._displayed_watch = {}
         self.stats = deque()
         self.total_sample_frames = 0
         self._closing = False
@@ -440,7 +436,9 @@ class ChipView(Workbench, tk.Tk):
         self._build_running = False
         self.uv4_var = tk.StringVar(value=find_uv4())
         self.cmake_preset_var = tk.StringVar(value='')
+        self.init_shell(APPEARANCE_PATH.with_name('workspaces.json'), enable_agent)
         self._build_ui()
+        self.bind_status()
         self.agent_broker = None
         if enable_agent:
             from agent_api import AgentAPI
@@ -646,49 +644,6 @@ class ChipView(Workbench, tk.Tk):
         else:
             self.iconify()
 
-    def _draw_bottom_bar(self, event=None):
-        canvas = getattr(self, 'info_row', None)
-        if canvas is None or not canvas.winfo_exists():
-            return
-        self._schedule_bottom_bar_layout()
-
-    def _schedule_bottom_bar_layout(self):
-        canvas = getattr(self, 'info_row', None)
-        if canvas is None or not canvas.winfo_exists() or self._bottom_layout_after is not None:
-            return
-        self._bottom_layout_after = canvas.after_idle(self._layout_bottom_bar)
-
-    def _layout_bottom_bar(self):
-        self._bottom_layout_after = None
-        canvas = getattr(self, 'info_row', None)
-        windows = getattr(self, '_bottom_windows', None)
-        if canvas is None or not windows or not canvas.winfo_exists():
-            return
-        if not all(name in windows for name in ('quick_connect', 'status', 'connection', 'context')):
-            return
-        if not hasattr(self, 'context_info_frame') or not hasattr(self, 'connection_frame'):
-            return
-        width, height = canvas.winfo_width(), canvas.winfo_height()
-        center_y = height // 2
-        context_width = self.context_info_frame.winfo_reqwidth()
-        connection_width = self.connection_frame.winfo_reqwidth()
-        right_edge = width - 18
-        context_left = right_edge - context_width
-        connection_right = context_left - 14
-        connection_left = connection_right - connection_width
-        status_left = 98
-        status_width = max(60, connection_left - status_left - 10)
-        items = getattr(self, '_bottom_items', {})
-        if 'agent' in items:
-            canvas.coords(items['agent'], 31, center_y)
-        canvas.coords(windows['quick_connect'], 70, center_y)
-        canvas.coords(windows['status'], status_left + status_width / 2, center_y)
-        canvas.itemconfigure(windows['status'], width=status_width)
-        canvas.coords(windows['connection'], connection_right, center_y)
-        canvas.coords(windows['context'], right_edge, center_y)
-        for window in windows.values():
-            canvas.tag_raise(window)
-
     def _round_panel(self, widget):
         if sys.platform != 'win32':
             return
@@ -767,96 +722,6 @@ class ChipView(Workbench, tk.Tk):
         self.dock._round_edges = right_corners if joined else all_corners
         for panel in (self.sidebar_shell, self.sidebar, self.dock_shell, self.dock):
             self._queue_panel_region(panel)
-
-    def _apply_theme(self):
-        self.palette = dict(LIGHT_THEME if self.theme_var.get() == '浅色' else THEME)
-        self.pane_outline = '#cbd1d8' if self.theme_var.get() == '浅色' else '#41464d'
-        accent_set = DARK_ACCENTS if self.theme_var.get() != '浅色' else ACCENTS
-        self.palette['accent'] = accent_set.get(self.accent_var.get(), accent_set['蓝色'])
-        self.configure(background=self.palette['background'])
-        self.option_add('*Font', ('Microsoft YaHei UI', 9))
-        self.option_add('*Menu.background', self.palette['panel'])
-        self.option_add('*Menu.foreground', self.palette['text'])
-        self.option_add('*Menu.activeBackground', self.palette['selection'])
-        self.option_add('*Menu.activeForeground', self.palette['text'])
-        self.option_add('*Menu.borderWidth', 0)
-        self.option_add('*Menu.relief', 'flat')
-        self.option_add('*TCombobox*Listbox.background', self.palette['panel'])
-        self.option_add('*TCombobox*Listbox.foreground', self.palette['text'])
-        self.option_add('*TCombobox*Listbox.selectBackground', self.palette['selection'])
-        style = ttk.Style(self)
-        style.theme_use('clam')
-        style.configure('.', background=self.palette['background'], foreground=self.palette['text'],
-                        bordercolor=self.palette['border'], lightcolor=self.palette['border'],
-                        darkcolor=self.palette['border'], troughcolor=self.palette['editor'],
-                        font=('Microsoft YaHei UI', 9))
-        style.configure('TFrame', background=self.palette['panel'])
-        style.configure('TButton', background=self.palette['panel'], foreground=self.palette['text'], borderwidth=0,
-                        padding=(12, 6), focusthickness=1, focuscolor=self.palette['accent'])
-        style.map('TButton', background=[('active', self.palette['hover']), ('pressed', self.palette['selection'])],
-                  foreground=[('disabled', self.palette['muted']), ('pressed', self.palette['text'])])
-        button_text = '#ffffff'
-        style.configure('Accent.TButton', background=self.palette['accent'], foreground=button_text)
-        style.map('Accent.TButton', background=[('active', self.palette['accent']), ('pressed', self.palette['accent'])])
-        style.configure('Wave.TButton', padding=(8, 4))
-        style.configure('Wave.Live.TButton', foreground=self.palette['accent'], padding=(8, 4))
-        style.configure('Wave.TCombobox', padding=(4, 2))
-        style.configure('TEntry', fieldbackground=self.palette['editor'], foreground=self.palette['text'],
-                        insertcolor=self.palette['text'],
-                        padding=5, borderwidth=1)
-        style.map('TEntry', bordercolor=[('focus', self.palette['accent'])],
-                  fieldbackground=[('disabled', self.palette['background'])])
-        style.configure('TCombobox', fieldbackground=self.palette['editor'], background=self.palette['panel'],
-                        foreground=self.palette['text'],
-                        arrowcolor=self.palette['text'], padding=4, borderwidth=1)
-        style.map('TCombobox', fieldbackground=[('readonly', self.palette['editor']),
-                                                 ('disabled', self.palette['background'])],
-                  foreground=[('readonly', self.palette['text'])], bordercolor=[('focus', self.palette['accent'])])
-        style.configure('Treeview', rowheight=30, background=self.palette['editor'],
-                        fieldbackground=self.palette['editor'], borderwidth=0,
-                        font=('Consolas', 10))
-        style.map('Treeview', background=[('selected', self.palette['selection'])],
-                  foreground=[('selected', self.palette['text'])])
-        style.configure('Memory.Treeview', rowheight=22, background=self.palette['editor'],
-                        fieldbackground=self.palette['editor'], foreground=self.palette['text'],
-                        borderwidth=0, font=('Consolas', 9))
-        style.map('Memory.Treeview', background=[('selected', self.palette['selection'])],
-                  foreground=[('selected', self.palette['text'])])
-        style.map('Watch.Treeview', background=[], foreground=[])
-        style.configure('Treeview.Heading', background=self.palette['panel'], foreground=self.palette['muted'],
-                        relief='flat', borderwidth=0, padding=(10, 8),
-                        font=('Microsoft YaHei UI', 9))
-        style.map('Treeview.Heading', background=[('active', self.palette['hover'])])
-        style.configure('TCheckbutton', indicatorbackground=self.palette['panel'],
-                        indicatorforeground=self.palette['text'], focuscolor=self.palette['accent'])
-        style.map('TCheckbutton', background=[('active', self.palette['background'])],
-                  indicatorbackground=[('selected', self.palette['accent'])])
-        style.configure('TScrollbar', background=self.palette['panel'], troughcolor=self.palette['background'],
-                        arrowcolor=self.palette['muted'],
-                        borderwidth=0, arrowsize=12)
-        style.map('TScrollbar', background=[('active', self.palette['hover'])])
-        style.configure('TPanedwindow', background=self.palette['background'])
-        style.configure('TNotebook', background=self.palette['panel'], borderwidth=0)
-        style.configure('TNotebook.Tab', background=self.palette['panel'], foreground=self.palette['muted'], padding=(8, 6))
-        style.map('TNotebook.Tab', background=[('selected', self.palette['editor']), ('active', self.palette['hover'])],
-                  foreground=[('selected', self.palette['text'])])
-        style.configure('Sash', background=self.palette['background'], bordercolor=self.palette['background'],
-                        sashthickness=4, gripcount=0)
-        style.configure('TLabelframe', borderwidth=1, relief='solid')
-        style.configure('TLabelframe.Label', foreground=self.palette['muted'])
-        style.configure('Muted.TLabel', foreground=self.palette['muted'])
-        style.configure('ConnectionDot.TLabel', foreground='#22c55e' if self.theme_var.get() != '浅色' else '#16803c')
-        style.configure('Section.TLabel', foreground=self.palette['text'], font=('Microsoft YaHei UI', 10, 'bold'))
-        style.configure('Sidebar.TFrame', background=self.palette['panel'])
-        style.configure('BottomBar.TFrame', background=self.palette['background'])
-        style.configure('BottomBar.TLabel', background=self.palette['background'], foreground=self.palette['muted'])
-        style.configure('Workspace.TButton', background=self.palette['background'], foreground=self.palette['muted'],
-                        padding=(12, 8), focusthickness=1, focuscolor=self.palette['accent'])
-        style.map('Workspace.TButton', background=[('active', self.palette['hover'])],
-                  foreground=[('active', self.palette['text'])])
-        style.configure('Workspace.Active.TButton', background=self.palette['panel'], foreground=self.palette['accent'],
-                        padding=(12, 8), focusthickness=1, focuscolor=self.palette['accent'])
-        style.configure('Horizontal.TProgressbar', background=self.palette['accent'], borderwidth=0, thickness=3)
 
     def _apply_memory_theme(self):
         if hasattr(self, 'memory_tree') and self.memory_tree.winfo_exists():
@@ -1294,9 +1159,12 @@ class ChipView(Workbench, tk.Tk):
                                command=lambda n=name: self.show_config(n, toggle=True))
             button.pack(side='top', fill='x', pady=4)
             self._bind_sidebar_tooltip(button, label)
+            button.mark = tk.Frame(button,width=3,bg=self.palette['accent'])
+            button.mark.bind('<Button-1>', lambda _,b=button:b.invoke())
             self.sidebar_buttons[label] = button
             self._sidebar_button_names[label] = name
         self._agent_activity_icon = make_icon(self, 'agent', self.palette['muted'])
+        self._agent_icon_state = (False, self.palette['muted'])
         self._bottom_items = {
             'agent': self.info_row.create_image(
                 31, 24, image=self._agent_activity_icon, anchor='center', tags=('agent-control',)),
@@ -1375,18 +1243,8 @@ class ChipView(Workbench, tk.Tk):
         self.workspace_pages = {}
         self._visible_workspace_page = None
         self.welcome_page = ttk.Frame(self.workspace_body)
-        welcome = ttk.Frame(self.welcome_page)
-        welcome.place(relx=.5, rely=.48, anchor='center')
-        welcome_icon = self._icon.subsample(2, 2) if hasattr(self, '_icon') else make_icon(self, 'agent', self.palette['border'], 128)
-        ttk.Label(welcome, image=welcome_icon).pack(pady=(0, 22))
-        self._welcome_icon = welcome_icon
-        ttk.Label(welcome, text='ChipView', style='Section.TLabel', font=('Segoe UI', 25, 'bold')).pack(pady=(0, 8))
-        ttk.Label(welcome, text='\u6253\u5f00\u5de5\u7a0b\u6216\u9009\u62e9\u4e00\u4e2a\u5de5\u4f5c\u533a\u5f00\u59cb\u8c03\u8bd5', style='Muted.TLabel').pack(pady=(0, 22))
-        welcome_actions = ttk.Frame(welcome)
-        welcome_actions.pack()
-        ttk.Button(welcome_actions, text='\u6253\u5f00\u5de5\u7a0b', style='Accent.TButton', command=self.open_project).pack(side='left', padx=5)
-        ttk.Button(welcome_actions, text='\u6253\u5f00\u6e90\u6587\u4ef6', command=self.open_editor_file).pack(side='left', padx=5)
-        ttk.Button(welcome_actions, text='\u5f00\u59cb\u76d1\u89c6', command=lambda: self.show_workspace('monitor')).pack(side='left', padx=5)
+        self.build_welcome()
+
         self._build_right_sidebar()
         root = ttk.Frame(self.workspace_body, padding=(10, 8, 10, 6))
         self.workspace_pages['monitor'] = root
@@ -1554,6 +1412,7 @@ class ChipView(Workbench, tk.Tk):
         file_menu = tk.Menu(self.menu_bar, tearoff=False)
         file_menu.add_command(label='打开工程目录…', command=self.open_project)
         file_menu.add_command(label='打开源文件…', command=self.open_editor_file)
+        file_menu.add_command(label='加载 AXF / ELF…', command=self.load_symbols)
         file_menu.add_command(label='保存', command=self._save_active_workspace, accelerator='Ctrl+S')
         file_menu.add_command(label='关闭标签页', command=self._close_active_workspace, accelerator='Ctrl+W')
         file_menu.add_separator()
@@ -1572,8 +1431,13 @@ class ChipView(Workbench, tk.Tk):
         select_menu.add_command(label='全选', command=lambda: self._editor_menu_event('<<SelectAll>>'), accelerator='Ctrl+A')
         self.menu_bar.add_cascade(label='选择', menu=select_menu)
         view_menu = tk.Menu(self.menu_bar, tearoff=False)
+        presets = tk.Menu(view_menu,tearoff=False)
+        for layout in ('编程','调试','调参','辨识','分析'):
+            presets.add_command(label=layout,command=lambda mode=layout:self.layout_preset(mode))
+        view_menu.add_cascade(label='工作区布局',menu=presets)
         view_menu.add_command(label='资源管理器', command=lambda: self.show_config('explorer'))
         view_menu.add_command(label='右侧栏', command=self.toggle_right_sidebar)
+        view_menu.add_command(label='放大波形窗口', command=self.open_wave_window)
         view_menu.add_command(label='监视', command=lambda: self.show_workspace('monitor'))
         view_menu.add_command(label='代码', command=lambda: self.show_workspace('editor'))
         self.menu_bar.add_cascade(label='查看', menu=view_menu)
@@ -1581,9 +1445,13 @@ class ChipView(Workbench, tk.Tk):
         goto_menu.add_command(label='转到行…', command=self.go_to_editor_line, accelerator='Ctrl+G')
         goto_menu.add_command(label='查找…', command=self.focus_editor_find, accelerator='Ctrl+F')
         tools_menu = tk.Menu(self.menu_bar, tearoff=False)
-        tools_menu.add_command(label='轮式底盘 PRBS 辨识', command=lambda: self.show_workspace('wheel_prbs'))
-        tools_menu.add_command(label='波形分析与记录…', command=self.show_analysis)
-        tools_menu.add_command(label='调试面板…', command=self.show_debug)
+        tools_menu.add_command(label='命令面板…', accelerator='Ctrl+Shift+P',command=self.command_palette)
+        tools_menu.add_separator()
+        for label, action in self.builtin_tools().items():
+            tools_menu.add_command(label=label, command=action)
+        tools_menu.add_separator()
+        tools_menu.add_command(label='停止采样',command=lambda:self.worker.submit('stop_sampling'))
+        tools_menu.add_command(label='暂停CPU',command=lambda:self.control_cpu('halt'))
         tools_menu.add_command(label='暂停后快照', command=lambda: self.worker.submit('debug_action', 'snapshot'))
         help_menu = tk.Menu(self.menu_bar, tearoff=False)
         help_menu.add_command(label='检查软件更新', command=self.check_for_updates)
@@ -1907,8 +1775,9 @@ class ChipView(Workbench, tk.Tk):
                              activebackground=self.palette['hover'], activeforeground=self.palette['text'])
         self._highlight_sidebar()
         self._highlight_workspace()
-        self._agent_activity_icon = make_icon(self, 'agent', self.palette['muted'])
-        self.info_row.itemconfigure(self._bottom_items['agent'], image=self._agent_activity_icon)
+        self._apply_explorer_theme()
+        self.wheel_prbs_page._draw()
+        self._update_agent_indicator()
         self._draw_bottom_bar()
         self.quick_connect_button.configure(
             background=self.palette['background'], activebackground=self.palette['hover'],
@@ -1916,8 +1785,8 @@ class ChipView(Workbench, tk.Tk):
         self._quick_connection_appearance = None
         self._set_quick_connection_state(
             'connected' if self.connected else ('pending' if self._probe_connect_pending else 'disconnected'))
-        self._left_layout_icon = make_icon(self, 'explorer', self.palette['muted'], 18)
-        self._right_layout_icon = make_icon(self, 'layout', self.palette['muted'], 18)
+        self._left_layout_icon = make_icon(self, 'left-pane', self.palette['muted'], 20)
+        self._right_layout_icon = make_icon(self, 'right-pane', self.palette['muted'], 20)
         self._release_bell_icon = make_bell_icon(
             self, self.palette['accent'] if self.release_notes_unread else self.palette['muted'],
             self.release_notes_unread, 18)
@@ -1946,6 +1815,25 @@ class ChipView(Workbench, tk.Tk):
             }, ensure_ascii=False), encoding='utf-8')
         except OSError as exc:
             self.status_var.set(f'个性化设置保存失败：{exc}')
+
+    def _apply_explorer_theme(self):
+        """同步资源管理器专用 Treeview 和滚动条的主题颜色。"""
+        tree = getattr(self, 'project_tree', None)
+        if tree is not None and tree.winfo_exists():
+            style = ttk.Style(self)
+            style.configure('Project.Treeview',
+                            background=self.palette['panel'],
+                            fieldbackground=self.palette['panel'],
+                            foreground=self.palette['text'])
+            style.map('Project.Treeview',
+                      background=[('selected', self.palette['selection'])],
+                      foreground=[('selected', self.palette['text'])])
+            tree.configure(style='Project.Treeview')
+        scrollbar = getattr(self, 'explorer_scrollbar', None)
+        if scrollbar is not None and scrollbar.winfo_exists():
+            scrollbar.configure(background=self.palette['panel'],
+                                troughcolor=self.palette['panel'],
+                                activebackground=self.palette['accent'])
 
     def _create_config_panel(self, name, title):
         panel = ttk.Frame(self.dock)
@@ -2025,6 +1913,11 @@ class ChipView(Workbench, tk.Tk):
         for label, button in self.sidebar_buttons.items():
             name = self._sidebar_button_names[label]
             active = name == self.active_panel
+            if active:
+                button.mark.configure(bg=self.palette['accent'])
+                button.mark.place(x=0,rely=.14,relheight=.72)
+            else:
+                button.mark.place_forget()
             button.configure(image=self._sidebar_icons[name, active],
                              background=self.palette['hover'] if active else self.palette['panel'],
                              activebackground=self.palette['hover'],
@@ -3191,6 +3084,8 @@ class ChipView(Workbench, tk.Tk):
             self._open_project_path(self.project_root, self.project_combo.current())
 
     def _open_project_path(self, folder, target_index=0):
+        if self.block_reconfigure():
+            return
         if self.sampling or self.flashing:
             self.status_var.set('请先停止采样或等待烧录完成再切换工程')
             return
@@ -3211,6 +3106,8 @@ class ChipView(Workbench, tk.Tk):
         threading.Thread(target=discover, daemon=True).start()
 
     def _apply_project(self, root, targets, index=0, sync_worker=True, loaded_symbols=None):
+        self.remember_project()
+        self._profile_key = None
         self.project_root = Path(root)
         self.project_targets = targets
         self.project_path_var.set(str(root))
@@ -3290,6 +3187,9 @@ class ChipView(Workbench, tk.Tk):
         return self.project_targets[index] if 0 <= index < len(self.project_targets) else None
 
     def _select_project_target(self, event=None, sync_worker=True, loaded_symbols=None):
+        if self.block_reconfigure():
+            self._restore_project_target_selection()
+            return
         if self.replay_reader:
             self._restore_project_target_selection()
             self.status_var.set('请先退出回放再切换工程')
@@ -3301,6 +3201,8 @@ class ChipView(Workbench, tk.Tk):
         target = self._project_target()
         if target is None:
             return
+        if self._profile_key and self._profile_key[1] != self.project_combo.current():
+            self.remember_project()
         self._active_project_target_index = self.project_combo.current()
         self._sync_build_tool_ui(target)
         if sync_worker and self.connected and target.target != self.connected_target:
@@ -3337,6 +3239,8 @@ class ChipView(Workbench, tk.Tk):
         else:
             symbols_ok = self._load_symbols_path(path, sync_worker=sync_worker) if path else False
         self._select_project_firmware()
+        if sync_worker:
+            self.restore_project(self._active_project_target_index)
         missing = []
         if not target.symbols or not symbols_ok:
             missing.append('AXF/ELF未生成或缺少调试信息')
@@ -3617,6 +3521,8 @@ class ChipView(Workbench, tk.Tk):
             variable.set(path)
 
     def connect_probe(self, quick=False):
+        if self.block_reconfigure():
+            return
         if self.flashing or self._probe_connect_pending:
             return
         try:
@@ -3645,7 +3551,19 @@ class ChipView(Workbench, tk.Tk):
         except Exception as exc:
             self.status_var.set(str(exc))
 
+    def block_reconfigure(self):
+        if self.demo or self.demo_pending:
+            self.status_var.set('请先退出模拟设备')
+            return True
+        if self.wheel_prbs_page.active or self.wheel_prbs_page.pending:
+            self.status_var.set('请先停止辨识并等待固件确认')
+            self.show_workspace('wheel_prbs')
+            return True
+        return False
+
     def disconnect_probe(self):
+        if not self.demo and self.block_reconfigure():
+            return
         if not self.flashing and not self._probe_connect_pending and not self._quick_disconnect_pending:
             self._quick_disconnect_pending = True
             self._set_quick_connection_state('pending')
@@ -3661,6 +3579,8 @@ class ChipView(Workbench, tk.Tk):
             self._load_symbols_path(path)
 
     def _load_symbols_path(self, path, sync_worker=True):
+        if self.block_reconfigure():
+            return False
         if self.replay_reader:
             self.status_var.set('请先退出回放再加载符号')
             return False
@@ -3674,6 +3594,7 @@ class ChipView(Workbench, tk.Tk):
             return False
 
     def _apply_symbol_table(self, table, sync_worker=True):
+        self.wheel_prbs_page.reset()
         self._clear_watch()
         self.last_values.clear()
         self.wave.clear()
@@ -3689,6 +3610,8 @@ class ChipView(Workbench, tk.Tk):
         self.filter_symbols()
 
     def check_symbols(self):
+        if self.block_reconfigure():
+            return
         if self.flashing or self._probe_connect_pending:
             return
         if not self.connected:
@@ -3758,6 +3681,9 @@ class ChipView(Workbench, tk.Tk):
         return expression == parent or expression.startswith(parent + '.') or expression.startswith(parent + '[')
 
     def _clear_watch(self):
+        self.markers.clear()
+        self.reference.clear()
+        self.math_channels.clear()
         self.watch = []
         self.watch_roots = []
         self.watch_nodes.clear()
@@ -3771,6 +3697,7 @@ class ChipView(Workbench, tk.Tk):
         self.watch_tree.delete(*self.watch_tree.get_children())
 
     def _rebuild_watch_tree(self):
+        self._displayed_watch.clear()
         opened = {name for name in self.watch_nodes if self.watch_tree.item(name, 'open')}
         selected = self.watch_tree.selection()
         self.watch_tree.delete(*self.watch_tree.get_children())
@@ -3928,6 +3855,8 @@ class ChipView(Workbench, tk.Tk):
             self.worker.submit('read_once', True)
 
     def control_cpu(self, action):
+        if self.block_reconfigure():
+            return
         if not self.flashing:
             self.worker.submit('control', action)
 
@@ -3938,6 +3867,8 @@ class ChipView(Workbench, tk.Tk):
             self.firmware_var.set(path)
 
     def start_flash(self):
+        if self.block_reconfigure():
+            return
         if self._probe_connect_pending:
             return
         if not self.connected or self.flashing or self._project_loading:
@@ -4040,10 +3971,18 @@ class ChipView(Workbench, tk.Tk):
                 symbol_type = 'AXF' if build_system == 'keil' else 'ELF'
                 hint = '，详见右侧编译输出' if state == 'error' else f'，烧录新固件后请重新加载 {symbol_type}'
                 self.status_var.set(f'{built_target.name} · {build_label}{hint}')
+            elif kind == 'cpu_state':
+                self.cpu_state = str(payload).split('.')[-1]
+            elif kind == 'demo_ready':
+                self.begin_demo(payload)
+            elif kind == 'demo_failed':
+                self.demo_pending = False
+                self.status_var.set(payload)
             elif kind == 'connected':
                 self._probe_connect_pending = False
                 self.connected = True
                 self._set_quick_connection_state('connected')
+                self.cpu_state = str(payload['state']).split('.')[-1]
                 self.connected_target = payload['target']
                 self.target_var.set(payload['target'])
                 self.pack_var.set(payload.get('pack', self.pack_var.get()))
@@ -4051,7 +3990,7 @@ class ChipView(Workbench, tk.Tk):
                 selected_probe = next((label for label, uid in self.probes.items() if uid == payload.get('uid')), None)
                 if selected_probe:
                     self.probe_var.set(selected_probe)
-                self.connection_var.set(f"{payload['target']}   ·   {payload['frequency']/1000:g} kHz")
+                self.connection_var.set(f"{payload['target']}  ·  {payload['frequency']/1e6:g} MHz")
                 self.connection_dot.configure(style='ConnectionDot.TLabel')
                 self.symbols_match = None
                 self._clear_live_values()
@@ -4064,6 +4003,8 @@ class ChipView(Workbench, tk.Tk):
                 self.status_var.set(f"已连接{payload['target']} · SWD {payload['frequency']/1000:g}kHz · {payload['flash_label']} · {payload['state']}")
             elif kind == 'disconnected':
                 self.connected = False
+                if self.demo:
+                    self.end_demo()
                 self._quick_disconnect_pending = False
                 self._set_quick_connection_state('pending' if self._probe_connect_pending else 'disconnected')
                 self.connected_target = ''
@@ -4135,6 +4076,9 @@ class ChipView(Workbench, tk.Tk):
                 self._handle_update_check(payload)
             elif kind == 'update_download_done':
                 self._handle_update_download(payload)
+            elif kind == 'prbs':
+                if self.connected and not self.flashing and not self.replay_reader:
+                    self.wheel_prbs_page.receive(*payload)
             elif kind == 'samples':
                 if self.connected and not self.flashing:
                     self._accept_samples(payload)
@@ -4154,7 +4098,10 @@ class ChipView(Workbench, tk.Tk):
                 self._end_flash(kind == 'flash_done', payload)
             else:
                 self.workbench_event(kind, payload)
-        self._refresh_values()
+        if time.monotonic() >= getattr(self, '_next_watch_render', 0):
+            self._refresh_values()
+            self._next_watch_render = time.monotonic() + .09
+        self.refresh_shell()
         self._update_agent_indicator()
         self.draw_wave()
         if self._closing and not self.worker.is_alive():
@@ -4178,7 +4125,9 @@ class ChipView(Workbench, tk.Tk):
         for timestamp, values, count, duration in samples:
             if self.origin is None:
                 self.origin = timestamp
-            self.samples.append((timestamp - self.origin, values.copy()))
+            if self.math_channels:
+                values = self.derived_values(values)
+            self.samples.append((timestamp - self.origin, values))
             self.wave.append((timestamp, values))
             self.stats.append((timestamp, count, duration))
             self.last_values.update(values)
@@ -4187,6 +4136,8 @@ class ChipView(Workbench, tk.Tk):
                 self.stats.popleft()
 
     def _clear_live_values(self):
+        self._displayed_watch.clear()
+        self.wheel_prbs_page.reset()
         if self.replay_reader:
             return
         self.last_values.clear()
@@ -4200,7 +4151,10 @@ class ChipView(Workbench, tk.Tk):
         for node in self.watch:
             if node.expression in self.last_values:
                 mode = {'十进制': 'decimal', '十六进制': 'hex', '枚举': 'enum'}.get(self.watch_format_var.get(), 'decimal')
-                self.watch_tree.set(node.expression, 'value', node.display(self.last_values[node.expression], mode))
+                value = node.display(self.last_values[node.expression], mode)
+                if self._displayed_watch.get(node.expression) != value:
+                    self.watch_tree.set(node.expression,'value',value)
+                    self._displayed_watch[node.expression] = value
         if len(self.stats) >= 2:
             dt = self.stats[-1][0] - self.stats[0][0]
             if dt > 0:
@@ -4269,7 +4223,7 @@ class ChipView(Workbench, tk.Tk):
         signature = (canvas.winfo_width(), canvas.winfo_height(), live_extent, self.origin,
                      tuple(self.wave_colors.items()), self._wave_seconds(), self.plot_end, self.axis_mode.get(),
                      self.axis_low.get(), self.axis_high.get(), tuple(self.axis_ranges.items()),
-                     tuple(self.plot_cursors.items()), frozenset(self.plot_hidden),
+                     tuple(self.markers), id(self.reference), tuple(self.plot_cursors.items()), frozenset(self.plot_hidden),
                      self.replay_position.get() if self.plot_end is None else None, self.replay_reader,
                      tuple(self.palette.items()), self.wave[-1][0] if self.wave and not self.wave_colors else None)
         if getattr(canvas, '_last_signature', None) == signature:
@@ -4299,7 +4253,7 @@ class ChipView(Workbench, tk.Tk):
             threading.Thread(target=save, daemon=True).start()
 
     def save_config(self):
-        path = filedialog.asksaveasfilename(defaultextension='.json', initialfile='chip_view_watch.json')
+        path = filedialog.asksaveasfilename(defaultextension='.chipview',initialfile='workspace.chipview',filetypes=[('ChipView 工程配置','*.chipview'),('JSON','*.json')])
         if not path:
             return
         def serialize(nodes):
@@ -4307,6 +4261,7 @@ class ChipView(Workbench, tk.Tk):
                      'manual_type': n.type.name if n.expression.startswith('0x') else None} for n in nodes]
         config = {'symbols': self.elf_var.get(), 'target': self.target_var.get(), 'pack': self.pack_var.get(),
                   'clock_khz': self.clock_var.get(), 'sample_hz': self.hz_var.get(),
+                  'colors': dict(self.wave_colors), 'hidden': sorted(self.plot_hidden),
                   'watch': serialize(self.watch), 'watch_roots': serialize(self.watch_roots),
                   'plot': {'axis_mode': self.axis_mode.get(), 'low': self.axis_low.get(), 'high': self.axis_high.get(),
                            'seconds': self.seconds_var.get(), 'buffer_frames': self.buffer_frames.get()}}
@@ -4314,9 +4269,11 @@ class ChipView(Workbench, tk.Tk):
         self.status_var.set(f'已保存配置：{path}')
 
     def load_config(self):
+        if self.block_reconfigure():
+            return
         if self.sampling or self.flashing or self.replay_reader:
             return
-        path = filedialog.askopenfilename(filetypes=[('观测配置', '*.json')])
+        path = filedialog.askopenfilename(filetypes=[('观测配置', '*.chipview *.json')])
         if not path:
             return
         try:
@@ -4340,6 +4297,12 @@ class ChipView(Workbench, tk.Tk):
                                     if not any(self._watch_contains(root.expression, node.expression) for root in self.watch_roots))
             self._rebuild_watch_tree()
             self.worker.submit('set_watch', list(self.watch))
+            for node in self.watch:
+                color = config.get('colors',{}).get(node.expression)
+                if isinstance(color,str) and re.fullmatch(r'#[0-9a-fA-F]{6}',color):
+                    self.wave_colors[node.expression] = color
+            self.plot_hidden.update(k for k in self.wave_colors if k in config.get('hidden',[]))
+            self._style_watch_rows()
             plot = config.get('plot', {})
             from advanced_plot import AXIS_MODES
             if plot.get('axis_mode') in AXIS_MODES:
@@ -4351,6 +4314,10 @@ class ChipView(Workbench, tk.Tk):
             self.status_var.set(f'配置载入失败：{exc}')
 
     def close(self):
+        if not self.demo and self.connected and (self.wheel_prbs_page.active or self.wheel_prbs_page.pending):
+            self.show_workspace('wheel_prbs')
+            if not messagebox.askyesno('辨识尚未确认停止','关闭软件不会停止电机。已通过其他方式确认设备安全，仍要退出吗？',parent=self,default='no'):
+                return
         if self._build_running:
             self.status_var.set('\u6784\u5efa\u5b8c\u6210后\u518d\u5173\u95ed')
             return
@@ -4364,46 +4331,9 @@ class ChipView(Workbench, tk.Tk):
             self.status_var.set('正在烧录，完成后可关闭')
             return
         if not self._closing:
+            self.remember_project()
             self._closing = True
             self.worker.submit('close')
-
-    def _update_agent_indicator(self):
-        broker = getattr(self, 'agent_broker', None)
-        connected = bool(broker and time.monotonic() - broker.last_client_activity < 30)
-        state = 'Agent 已连接' if connected else '等待 Agent 接入'
-        if hasattr(self, 'agent_status_var'):
-            port = f' \u00b7 \u672c\u673a\u7aef\u53e3 {broker.endpoint["port"]}' if broker else ''
-            if self.agent_status_var.get() != state + port:
-                self.agent_status_var.set(state + port)
-        if hasattr(self, 'right_agent_var') and self.right_agent_var.get() != state:
-            self.right_agent_var.set(state)
-
-    def show_agent(self):
-        if 'agent' not in self.config_panels:
-            body = self._create_config_panel('agent', 'Agent')
-            ttk.Label(body, text='MCP \u63a5\u5165\u4e0e\u672c\u673a\u8c03\u8bd5\u4f1a\u8bdd\u72b6\u6001',
-                      style='Muted.TLabel', wraplength=260).pack(anchor='w', pady=(0, 12))
-            self.agent_status_var = tk.StringVar()
-            ttk.Label(body, textvariable=self.agent_status_var, wraplength=260).pack(anchor='w', pady=(0, 12))
-            ttk.Button(body, text='\u590d\u5236 MCP \u914d\u7f6e', command=self.copy_agent_config).pack(fill='x', pady=4)
-            ttk.Button(body, text='\u5bfc\u51fa\u914d\u7f6e\u4e0e Skill', command=self.export_agent_config).pack(fill='x', pady=4)
-        self._update_agent_indicator()
-        self.show_config('agent')
-
-    def copy_agent_config(self):
-        from agent_transport import client_configs
-        self.clipboard_clear()
-        self.clipboard_append(json.dumps(client_configs()['mcp.json'], ensure_ascii=False, indent=2))
-        self.status_var.set('MCP 配置已复制')
-
-    def export_agent_config(self):
-        from agent_transport import export_configs
-        folder = filedialog.askdirectory(title='导出 Agent 接入配置')
-        if folder:
-            try:
-                self.status_var.set('已导出：' + export_configs(folder))
-            except OSError as exc:
-                self.status_var.set(f'导出失败：{exc}')
 
     def destroy(self):
         if self.replay_reader:

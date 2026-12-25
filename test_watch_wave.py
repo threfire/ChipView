@@ -10,7 +10,7 @@ from chip_view import ChipView
 from symbols import SymbolTable, TypeInfo, Variable, manual_variable
 from analysis_tools import MAX_WATCH
 
-AXF = Path(__file__).resolve().parents[1] / 'MDK-ARM/Odom/Odom.axf'
+from firmware_fixture import AXF
 
 
 class WatchWaveTest(unittest.TestCase):
@@ -20,6 +20,7 @@ class WatchWaveTest(unittest.TestCase):
 
     def setUp(self):
         self.app = ChipView(enable_agent=False)
+        self.app.show_workspace("monitor")
         self.app.symbols = self.table
         self.app.elf_var.set(str(AXF))
         self.app.update_idletasks()

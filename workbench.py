@@ -170,6 +170,7 @@ class Workbench:
         if path: self.worker.submit('start_recording', path)
 
     def open_replay(self):
+        if self.block_reconfigure(): return
         if self.flashing or self._replay_loading: return
         if self.sampling or self.worker.recorder:
             self.status_var.set('请先停止采样和记录，再打开回放'); return
@@ -203,6 +204,7 @@ class Workbench:
     def load_replay(self, path):
         reader = SessionReader(path)
         if self.replay_reader: self.close_replay()
+        self._live_math, self.math_channels = self.math_channels, {}
         self._live_watch = (list(self.watch), list(self.watch_roots), dict(self.wave_colors), self.symbols,
                             dict(self.last_values), set(self.plot_hidden))
         self._clear_watch()
@@ -259,6 +261,7 @@ class Workbench:
         self._clear_watch()
         (self.watch, self.watch_roots, self.wave_colors, self.symbols,
          self.last_values, self.plot_hidden) = self._live_watch
+        self.math_channels = self._live_math
         self._rebuild_watch_tree()
         self.plot_end = None
         self.status_var.set('已退出回放')

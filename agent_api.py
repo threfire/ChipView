@@ -38,6 +38,10 @@ class AgentAPI:
     def execute(self, name, arguments):
         if name not in TOOL_NAMES:
             raise ValueError('未知Agent工具')
+        if getattr(self.worker.prbs_stream, 'busy', False) and name not in ('status', 'list_variables', 'describe_variable'):
+            raise RuntimeError('辨识期间保留控制通道，请先停止辨识')
+        if self.worker.demo and name not in ('status', 'list_variables', 'describe_variable', 'read_variables', 'capture', 'read_memory'):
+            raise RuntimeError('模拟设备仅提供只读数据')
         return json_value(getattr(self, name)(**arguments))
 
     def _target(self):
@@ -74,7 +78,8 @@ class AgentAPI:
 
     def status(self):
         session = self.worker.session
-        return {'connected': session is not None, 'target': self.worker.target_name,
+        return {'demo': self.worker.demo, 'experiment': bool(getattr(self.worker.prbs_stream, 'busy', False)),
+                'connected': session is not None, 'target': self.worker.target_name,
                 'state': str(session.target.get_state()) if session else None,
                 'sampling': self.worker.sampling, 'watch_count': len(self.worker.variables),
                 'symbols': self.worker.symbol_table.path if self.worker.symbol_table else None,
@@ -199,6 +204,9 @@ class AgentAPI:
         return {'address': f'0x{start:08X}', 'length': length, 'hex': data.hex(' ')}
 
     def capture(self, expressions, duration=1.0, frequency=100, sample_limit=1000, csv_path=''):
+        epoch = self.worker.request_epoch or self.worker.capture_epoch
+        if epoch is not self.worker.capture_epoch:
+            raise RuntimeError('排队中的采集已取消')
         if not math.isfinite(duration) or not 0.05 <= duration <= 10 or not math.isfinite(frequency) or not 1 <= frequency <= 2000:
             raise ValueError('采样时长须为0.05～10秒，频率为1～2000Hz')
         if not 0 <= sample_limit <= 2000:
@@ -207,12 +215,16 @@ class AgentAPI:
             raise ValueError('界面正在采样，可先停止采样或使用read_variables单次读取')
         nodes = self._nodes(expressions)
         original = self.worker.variables
+        if getattr(self.worker.prbs_stream, 'busy', False):
+            raise RuntimeError('辨识期间无法开始独占采集')
         rows, durations = [], []
         try:
             self.worker.set_watch(nodes)
             self.worker.sampling = True
             start, next_read = time.perf_counter(), time.perf_counter()
             while time.perf_counter() - start < duration and len(rows) < 20000:
+                if epoch is not self.worker.capture_epoch:
+                    raise RuntimeError('采集已取消，优先处理设备控制请求')
                 delay = next_read - time.perf_counter()
                 if delay > 0:
                     time.sleep(min(delay, 0.002))

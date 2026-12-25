@@ -20,8 +20,7 @@ from agent_transport import AgentBroker, rpc, export_configs
 from backend import DebugWorker
 from symbols import SymbolTable, manual_variable
 
-ROOT = Path(__file__).resolve().parents[1]
-AXF = ROOT / 'MDK-ARM/Odom/Odom.axf'
+from firmware_fixture import AXF
 
 
 class MemoryTarget:
@@ -306,7 +305,7 @@ class TransportTest(unittest.TestCase):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
         command = os.environ.get('CHIPVIEW_TEST_EXE', sys.executable)
-        args = ['--mcp'] if os.environ.get('CHIPVIEW_TEST_EXE') else [str(ROOT / 'ChipView/chip_view.py'), '--mcp']
+        args = ['--mcp'] if os.environ.get('CHIPVIEW_TEST_EXE') else [str(Path(__file__).with_name('chip_view.py')), '--mcp']
         parameters = StdioServerParameters(command=command, args=args,
                                           env={**os.environ, 'CHIPVIEW_AGENT_ENDPOINT': str(self.endpoint_path)})
         async with stdio_client(parameters) as (reader, writer):
@@ -327,6 +326,38 @@ class TransportTest(unittest.TestCase):
 
 
 class AgentGUITest(unittest.TestCase):
+    def test_agent_face_follows_activity(self):
+        from chip_view import ChipView
+        from PIL import ImageTk
+        import time
+
+        app = ChipView(enable_agent=False)
+        app.withdraw()
+        try:
+            app.agent_broker = SimpleNamespace(last_client_activity=0, endpoint={'port': 1234})
+            app._update_agent_indicator()
+            idle = ImageTk.getimage(app._agent_activity_icon)
+            app.agent_broker.last_client_activity = time.monotonic()
+            app._update_agent_indicator()
+            active = app._agent_activity_icon
+            self.assertEqual(app.info_row.itemcget(app._bottom_items['agent'], 'image'), str(active))
+            face = ImageTk.getimage(active)
+            for x in (7, 10, 14):
+                red, green, blue, _ = face.getpixel((x, 9))
+                self.assertGreater(green, max(red, blue) + 60)
+            for y in (2, 17, 20):
+                self.assertEqual(face.crop((0, y, 22, y+1)).tobytes(), idle.crop((0, y, 22, y+1)).tobytes())
+            app._update_agent_indicator()
+            self.assertIs(active, app._agent_activity_icon)
+            app.agent_broker.last_client_activity -= 31
+            app._update_agent_indicator()
+            self.assertEqual(ImageTk.getimage(app._agent_activity_icon).tobytes(), idle.tobytes())
+        finally:
+            app.agent_broker = None
+            app.worker.submit('close')
+            app.worker.join(3)
+            app.destroy()
+
     def test_sidebar_width_and_connection_light(self):
         from chip_view import ChipView
         app = ChipView(enable_agent=False)
@@ -334,7 +365,7 @@ class AgentGUITest(unittest.TestCase):
         try:
             app.show_config('variables')
             app.update_idletasks()
-            self.assertEqual(int(app.dock.cget('width')), 360)
+            self.assertEqual(int(app.dock.cget('width')), 200)
             app.events.put(('connected', {'target': 'stm32h723xx', 'frequency': 1000000,
                                          'flash_label': 'Flash 1024KB', 'state': 'State.RUNNING'}))
             app._poll()
@@ -358,16 +389,19 @@ class AgentGUITest(unittest.TestCase):
 
     def test_project_and_symbol_events_preserve_worker_state(self):
         from chip_view import ChipView
+        if not AXF.exists():
+            self.skipTest('需要 ARM GCC 生成测试工程')
+        root = AXF.parent.resolve()
         app = ChipView(enable_agent=False)
         app.withdraw()
         try:
             api = AgentAPI(app.worker)
-            app.worker.call(api.open_project, str(ROOT))
+            app.worker.call(api.open_project, str(root))
             table = app.worker.symbol_table
             app._poll()
             app.worker.call(lambda: None)
             self.assertIs(app.worker.symbol_table, table)
-            self.assertEqual(app.project_root, ROOT)
+            self.assertEqual(app.project_root, root)
             self.assertEqual(app.elf_var.get(), table.path)
             app.worker.call(api.load_symbols, table.path, False)
             latest = app.worker.symbol_table

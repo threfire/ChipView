@@ -234,6 +234,12 @@ def _paths(app, canvas, layer, series):
                   for t, v in _minmax_envelope(points, right - left, start, end)]
         color = _channel_color(app, name)
         clip_top, clip_bottom = (y1 - top) * 2, (y2 - top) * 2 - 2
+        ref = getattr(app,'reference',{}).get(name,())
+        if ref:
+            pixels = [(t*dx, (y1-top)*2+(high-v)*dy) for t,v in ref if t <= end-start]
+            if len(pixels)>1:
+                for segment in _clip_trace(pixels,clip_top,clip_bottom):
+                    painter.line(segment,fill='#9099a5',width=2)
         if len(coords) >= 2:
             if all(clip_top <= y <= clip_bottom for _, y in coords):
                 painter.line(coords, fill=color, width=3)
@@ -284,6 +290,7 @@ def draw(app, canvas):
     canvas.configure(background=p['panel'])
     canvas._plot_readings = {}
     channels = [n.expression for n in app.watch if n.expression in app.wave_colors]
+    channels.extend(k for k in getattr(app,'math_channels',{}) if k in app.wave_colors)
     shown = _legend(app, canvas, channels, width, height)
     names = [n for n in shown if n not in app.plot_hidden]
     if names or app.replay_reader:
@@ -332,6 +339,11 @@ def draw(app, canvas):
     canvas._plot_image = ImageTk.PhotoImage(resized, master=canvas)
     tags = ('wave', 'wave_layer', 'grid') if names else ('wave_layer', 'grid')
     canvas.create_image(left, top, image=canvas._plot_image, anchor='nw', tags=tags)
+    for t,idx in getattr(app,'markers',()):
+        if start <= t <= end:
+            x = left + (t-start)*plot_width/(end-start)
+            canvas.create_line(x,top,x,bottom,dash=(3,4),fill=p['warning'],tags='marker')
+            canvas.create_text(x-3,top+10,text=f'M{idx}',fill=p['warning'],anchor='e',tags='marker')
     draw_timeline(app, canvas)
     _cursors(app, canvas)
     _readout(app, canvas, getattr(canvas, '_plot_pointer', None))

@@ -59,17 +59,24 @@ STROKES = {
 
 def render_icon(name, color, size):
     size = max(1, int(size))
-    if name == 'agent':
+    if name in ('agent', 'agent-active'):
         source = Image.open(Path(__file__).resolve().parent / 'assets' / 'agent.png').convert('RGBA')
+        # 120×84 原图中仅对两眼及连线着色，保留头部轮廓和身体。
+        face = (27, 24, 93, 47)
+        if name == 'agent-active':
+            mask = source.crop(face).convert('L').point(lambda value: 255 - value)
         tint = tuple(bytes.fromhex(color.lstrip('#')))
         pixels = []
-        for red, green, blue, alpha in source.getdata():
+        rgba = source.get_flattened_data() if hasattr(source, 'get_flattened_data') else source.getdata()
+        for red, green, blue, alpha in rgba:
             luminance = (red * 299 + green * 587 + blue * 114) // 1000
             if luminance < 160:
                 pixels.append((*tint, alpha * (255 - luminance) // 255))
             else:
                 pixels.append((red, green, blue, alpha))
         source.putdata(pixels)
+        if name == 'agent-active':
+            source.paste('#00bd52', face, mask)
         return source.resize((size, size), Image.Resampling.LANCZOS)
     scale = 6
     image = Image.new('RGBA', (size * scale,) * 2)

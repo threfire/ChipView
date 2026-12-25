@@ -12,7 +12,7 @@ from backend import COMMON_TARGETS, DebugWorker, device_capacity, firmware_segme
 from symbols import SymbolTable, Variable, TypeInfo, Member, manual_variable, plan_reads
 
 ROOT = Path(__file__).resolve().parents[1]
-AXF = ROOT / 'MDK-ARM/Odom/Odom.axf'
+from firmware_fixture import AXF
 
 
 class SymbolsTest(unittest.TestCase):
@@ -302,7 +302,7 @@ class BackendTest(unittest.TestCase):
 
     def test_firmware_hex_bin_axf_equal(self):
         for extension in ('hex', 'bin', 'axf'):
-            segments = firmware_segments(ROOT / f'MDK-ARM/Odom/Odom.{extension}')
+            segments = firmware_segments(AXF.with_suffix('.'+extension))
             validate_firmware(segments, 128)
             if extension == 'hex':
                 expected = segments
@@ -370,7 +370,7 @@ class BackendTest(unittest.TestCase):
     @patch('backend.FileProgrammer', FakeProgrammer)
     def test_flash_preserves_parameters_and_verifies(self):
         worker = self.worker()
-        worker.flash(str(ROOT / 'MDK-ARM/Odom/Odom.hex'), 0x08000000, True)
+        worker.flash(str(AXF.with_suffix('.hex')), 0x08000000, True)
         self.assertEqual(worker.session.target.flash[-4096:], b'\xCC' * 4096)
         options = worker.session.target.programmer_options
         self.assertEqual(options['chip_erase'], 'sector')
@@ -399,7 +399,7 @@ class BackendTest(unittest.TestCase):
     @patch('backend.FileProgrammer', FakeProgrammer)
     def test_full_erase_clears_parameters_and_programs_firmware(self):
         worker = self.worker()
-        filename = ROOT / 'MDK-ARM/Odom/Odom.hex'
+        filename = AXF.with_suffix('.hex')
         worker.flash(str(filename), 0x08000000, False, True)
         target = worker.session.target
         self.assertEqual(target.flash[-4096:], b'\xFF' * 4096)
@@ -423,7 +423,7 @@ class BackendTest(unittest.TestCase):
         worker = self.worker()
         worker.session.target.corrupt = True
         with self.assertLogs('backend', level='ERROR'):
-            worker.flash(str(ROOT / 'MDK-ARM/Odom/Odom.hex'), 0x08000000, True)
+            worker.flash(str(AXF.with_suffix('.hex')), 0x08000000, True)
         self.assertEqual(worker.session.target.reset_count, 0)
         events = []
         while not worker.events.empty():
@@ -436,7 +436,7 @@ class BackendTest(unittest.TestCase):
             worker.session.target.pid = pid
             worker.session.target.options = options
             with self.assertRaises(ValueError):
-                worker.flash(str(ROOT / 'MDK-ARM/Odom/Odom.hex'), 0x08000000, True)
+                worker.flash(str(AXF.with_suffix('.hex')), 0x08000000, True)
 
     def test_pack_is_available(self):
         self.assertTrue(Path(find_pack()).exists())
@@ -613,20 +613,20 @@ class UiTest(unittest.TestCase):
                     popup.assert_called_once_with(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
                     release.assert_called_once()
             with patch.object(app, 'refresh_probes'):
-                app.config_menu.invoke('连接设置…')
+                app.show_config('connection')
             self.assertEqual(app.active_panel, 'connection')
-            app.menus['视图'].invoke('放大波形窗口')
+            app.menus['查看'].invoke('放大波形窗口')
             self.assertIsNotNone(app.wave_window)
             app.close_wave_window()
             with patch.object(app.worker, 'submit') as submit:
-                app.menus['采样'].invoke('停止采样')
+                app.menus['工具'].invoke('停止采样')
                 submit.assert_called_with('stop_sampling')
-                app.menus['运行'].invoke('暂停CPU')
+                app.menus['工具'].invoke('暂停CPU')
                 submit.assert_called_with('control', 'halt')
-            self.assertEqual(app.connection_frame.grid_info()['column'], 2)
+            self.assertEqual(app.connection_frame.winfo_manager(), 'canvas')
             self.assertEqual(app.settings_button.pack_info()['side'], 'bottom')
             self.assertIs(app.settings_button.master, app.sidebar)
-            self.assertEqual(app.status_label.grid_info()['column'], 1)
+            self.assertEqual(app.status_label.winfo_manager(), 'canvas')
             self.assertEqual(str(app.status_label.cget('anchor')), 'center')
             app.hide_config()
             for label, name in [('连接设置', 'connection'), ('观测变量', 'variables'), ('固件烧录', 'flash')]:
@@ -644,6 +644,8 @@ class UiTest(unittest.TestCase):
         import tkinter as tk
         app = ChipView(enable_agent=False)
         try:
+            app.update()
+            app.show_workspace('monitor')
             app.update()
             initial_canvas_width = app.canvas.winfo_width()
             initial_toplevels = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel)]
@@ -684,12 +686,32 @@ class UiTest(unittest.TestCase):
                 style = user32.GetWindowLongW(hwnd, -16)
                 self.assertEqual(style & 0x00C00000, 0)
                 self.assertTrue(style & 0x00040000)
-                app._toggle_maximize()
+                from ctypes import wintypes
+                class Info(ctypes.Structure):
+                    _fields_ = [('size',wintypes.DWORD),('display',wintypes.RECT),
+                                ('work',wintypes.RECT),('flags',wintypes.DWORD)]
+                def bounds(rect):
+                    return rect.left, rect.top, rect.right, rect.bottom
+                def window_bounds():
+                    rect = wintypes.RECT()
+                    self.assertTrue(user32.GetWindowRect(hwnd,ctypes.byref(rect)))
+                    return bounds(rect)
+                original = window_bounds()
+                maximize = next(w for w in app.menu_strip.winfo_children()
+                                if 'image' in w.keys() and str(w.cget('image')) == str(app._window_control_icons[1]))
+                maximize.invoke()
                 app.update()
-                self.assertEqual(app.state(), 'zoomed')
-                app._toggle_maximize()
+                self.assertTrue(app._custom_maximized or app.state() == 'zoomed')
+                info = Info()
+                info.size = ctypes.sizeof(info)
+                monitor = user32.MonitorFromWindow(hwnd,2)
+                get_info = ctypes.WinDLL('user32').GetMonitorInfoW
+                self.assertTrue(get_info(ctypes.c_void_p(monitor),ctypes.byref(info)))
+                self.assertEqual(window_bounds(),bounds(info.work))
+                maximize.invoke()
                 app.update()
                 self.assertEqual(app.state(), 'normal')
+                self.assertEqual(window_bounds(),original)
             self.assertLess(app.menu_strip.winfo_y(), 10)
         finally:
             app.worker.submit('close')
@@ -709,7 +731,9 @@ class UiTest(unittest.TestCase):
                 self.assertEqual(app.canvas.cget('background'), LIGHT_THEME['editor'])
                 self.assertEqual(len(app.watch_tree.get_children()), 1)
                 from tkinter import ttk
-                self.assertEqual(ttk.Style(app).lookup('Accent.TButton', 'background'), '#7957b8')
+                self.assertEqual(ttk.Style(app).lookup('Accent.TButton', 'background'), '#7b61a8')
+                self.assertEqual(ttk.Style(app).lookup('Project.Treeview', 'background'), LIGHT_THEME['panel'])
+                self.assertEqual(ttk.Style(app).lookup('Project.Treeview', 'fieldbackground'), LIGHT_THEME['panel'])
                 app.hide_config()
                 app.settings_button.invoke()
                 self.assertEqual(app.active_panel, 'appearance')
@@ -739,18 +763,18 @@ class UiTest(unittest.TestCase):
             self.assertIsNone(app.active_panel)
             window = app.config_panels['connection']
             with patch.object(app, 'refresh_probes'):
-                app.config_menu.invoke('连接设置…')
+                app.show_config('connection')
                 self.assertEqual(app.active_panel, 'connection')
                 app.target_var.set('stm32f407vg')
                 app.hide_config()
-                app.config_menu.invoke('连接设置…')
+                app.show_config('connection')
                 self.assertIs(app.config_panels['connection'], window)
                 self.assertEqual(app.target_var.get(), 'stm32f407vg')
-            app.config_menu.invoke('固件烧录…')
+            app.show_config('flash')
             self.assertEqual(app.active_panel, 'flash')
             app.firmware_var.set(str(AXF))
             app.hide_config()
-            app.config_menu.invoke('固件烧录…')
+            app.show_config('flash')
             self.assertEqual(app.firmware_var.get(), str(AXF))
             self.assertIs(app.watch_tree.winfo_toplevel(), app)
             self.assertIs(app.canvas.winfo_toplevel(), app)
@@ -767,10 +791,10 @@ class UiTest(unittest.TestCase):
         app.withdraw()
         try:
             with patch('chip_view.filedialog.askopenfilename', return_value=str(AXF)):
-                app.config_menu.invoke('选择AXF/ELF文件…')
+                app.menus['文件'].invoke('加载 AXF / ELF…')
             self.assertIsNotNone(app.symbols)
             self.assertEqual(app.elf_var.get(), str(AXF.resolve()))
-            app.config_menu.invoke('观测变量…')
+            app.show_config('variables')
             self.assertEqual(app.active_panel, 'variables')
             item = next(i for i, node in app.nodes.items() if node.expression == 'g_xv7011')
             app.symbol_tree.selection_set(item)
