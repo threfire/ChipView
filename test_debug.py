@@ -694,7 +694,9 @@ class UiTest(unittest.TestCase):
                     return rect.left, rect.top, rect.right, rect.bottom
                 def window_bounds():
                     rect = wintypes.RECT()
-                    self.assertTrue(user32.GetWindowRect(hwnd,ctypes.byref(rect)))
+                    get_frame = ctypes.WinDLL('dwmapi').DwmGetWindowAttribute
+                    self.assertEqual(get_frame(ctypes.c_void_p(hwnd), 9, ctypes.byref(rect),
+                                               ctypes.sizeof(rect)), 0)
                     return bounds(rect)
                 original = window_bounds()
                 maximize = next(w for w in app.menu_strip.winfo_children()
@@ -707,7 +709,10 @@ class UiTest(unittest.TestCase):
                 monitor = user32.MonitorFromWindow(hwnd,2)
                 get_info = ctypes.WinDLL('user32').GetMonitorInfoW
                 self.assertTrue(get_info(ctypes.c_void_p(monitor),ctypes.byref(info)))
-                self.assertEqual(window_bounds(),bounds(info.work))
+                actual, expected = window_bounds(), bounds(info.work)
+                # DWM's visible frame can be inset a few pixels by the resize border.
+                self.assertTrue(all(abs(a-b) <= 8 for a,b in zip(actual,expected)),
+                                f'最大化工作区不匹配：{actual} != {expected}')
                 maximize.invoke()
                 app.update()
                 self.assertEqual(app.state(), 'normal')
@@ -914,7 +919,7 @@ class UiTest(unittest.TestCase):
                 with patch('chip_view.messagebox.askyesno', return_value=True) as confirm, \
                      patch.object(app.worker, 'submit') as submit:
                     app.start_flash()
-                    submit.assert_called_once_with('flash', str(AXF), 0x08000000,
+                    submit.assert_called_once_with('flash', str(AXF.resolve()), 0x08000000,
                                                    not full_erase, full_erase)
                     self.assertIn('清空片内Flash' if full_erase else '保留末尾4KB',
                                   confirm.call_args.args[1])
@@ -926,7 +931,7 @@ class UiTest(unittest.TestCase):
                 with patch('chip_view.messagebox.askyesno', return_value=True) as confirm, \
                      patch.object(app.worker, 'submit') as submit:
                     app.start_flash()
-                    submit.assert_called_once_with('flash', str(AXF), 0x08000000, False, False)
+                    submit.assert_called_once_with('flash', str(AXF.resolve()), 0x08000000, False, False)
                     self.assertIn('按扇区擦除', confirm.call_args.args[1])
             app._end_flash(True, '校验完成')
             self.assertFalse(app.flashing)

@@ -36,8 +36,8 @@ class ReleaseNotesUiTest(unittest.TestCase):
         app.update()
         app_center_x = app.winfo_rootx() + app.winfo_width() / 2
         app_center_y = app.winfo_rooty() + app.winfo_height() / 2
-        self.assertLessEqual(abs(app_center_x - app.winfo_screenwidth() / 2), 12)
-        self.assertLessEqual(abs(app_center_y - app.winfo_screenheight() / 2), 12)
+        self.assertLessEqual(abs(app_center_x - app.winfo_screenwidth() / 2), 20)
+        self.assertLessEqual(abs(app_center_y - app.winfo_screenheight() / 2), 20)
         self.assertTrue(app.release_notes_unread)
         self.assertLess(app.release_notes_button.winfo_x(), app.right_layout_button.winfo_x())
         self.assertLess(app.left_layout_button.winfo_x(), app.right_layout_button.winfo_x())

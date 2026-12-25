@@ -41,9 +41,9 @@ class ProjectTest(unittest.TestCase):
                 (output / name).write_bytes(b'fixture')
             target = scan_project(root)[0]
             self.assertEqual(target.target, 'stm32g484cetx')
-            self.assertEqual(target.source, project)
-            self.assertEqual(target.symbols[0], output / 'Odom.axf')
-            self.assertEqual(target.firmware[0], output / 'Odom.hex')
+            self.assertEqual(target.source.resolve(), project.resolve())
+            self.assertEqual(target.symbols[0].resolve(), (output / 'Odom.axf').resolve())
+            self.assertEqual(target.firmware[0].resolve(), (output / 'Odom.hex').resolve())
 
     def test_keil_targets_keep_separate_artifacts_and_allow_missing_outputs(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -83,16 +83,16 @@ class ProjectTest(unittest.TestCase):
             cmake_target = targets[0]
             self.assertEqual(cmake_target.build_preset, 'gcc')
             self.assertEqual(cmake_target.build_target, 'Board')
-            self.assertEqual(cmake_target.build_directory, cmake_dir)
+            self.assertEqual(cmake_target.build_directory.resolve(), cmake_dir.resolve())
             self.assertEqual(cmake_target.configure_preset, 'gcc')
             self.assertEqual(cmake_target.target, 'stm32h723xx')
-            self.assertEqual(cmake_target.symbols, [cmake_dir / 'Board.elf'])
-            self.assertEqual({path.parent for path in cmake_target.firmware}, {cmake_dir})
+            self.assertEqual([path.resolve() for path in cmake_target.symbols], [(cmake_dir / 'Board.elf').resolve()])
+            self.assertEqual({path.parent.resolve() for path in cmake_target.firmware}, {cmake_dir.resolve()})
             for output in (root / 'Objects').iterdir():
                 output.unlink()
             cmake, keil = scan_project(root)
             self.assertEqual((keil.symbols, keil.firmware), ([], []))
-            self.assertEqual(cmake.symbols, [cmake_dir / 'Board.elf'])
+            self.assertEqual([path.resolve() for path in cmake.symbols], [(cmake_dir / 'Board.elf').resolve()])
 
     def test_cmake_build_command_and_runner_use_project_directory(self):
         from cmake_build import build_command, run_build
@@ -186,8 +186,8 @@ class ExplorerUiTest(unittest.TestCase):
                 loaded = SimpleNamespace(path=str(output / 'Odom.axf'), variables={})
                 app._apply_project(root, scan_project(root), loaded_symbols=loaded)
                 self.assertEqual(app.target_var.get(), 'stm32g484cetx')
-                self.assertEqual(Path(app.firmware_var.get()), output / 'Odom.hex')
-                self.assertEqual(Path(app.elf_var.get()), output / 'Odom.axf')
+                self.assertEqual(Path(app.firmware_var.get()).resolve(), (output / 'Odom.hex').resolve())
+                self.assertEqual(Path(app.elf_var.get()).resolve(), (output / 'Odom.axf').resolve())
                 self.assertIsNotNone(app.symbols)
                 folder_node = next(item for item, path in app._project_paths.items()
                                    if path.name == 'Odom.uvprojx')
@@ -541,8 +541,8 @@ class EditorUiTest(unittest.TestCase):
                 app._poll_once()
                 self.assertEqual([call.args[0] for call in compiler.call_args_list], [
                     ['cmake', '--preset', 'arm-config'], ['cmake', '--build', '--preset', 'gcc', '--parallel']])
-                self.assertEqual(target.symbols, [build_dir / 'Board.elf'])
-                self.assertEqual(Path(app.firmware_var.get()), build_dir / 'Board.hex')
+                self.assertEqual([path.resolve() for path in target.symbols], [(build_dir / 'Board.elf').resolve()])
+                self.assertEqual(Path(app.firmware_var.get()).resolve(), (build_dir / 'Board.hex').resolve())
                 self.assertIn('Configure finished', app.build_output.get('1.0', 'end'))
                 self.assertIn('Build finished', app.build_output.get('1.0', 'end'))
 
