@@ -616,14 +616,19 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
             if not self._custom_maximized:
                 user32.GetWindowRect(hwnd, ctypes.byref(rect))
                 self._restore_window_rect = (rect.left, rect.top, rect.right, rect.bottom)
+                self._restore_minimum_size = self.minsize()
                 monitor = user32.MonitorFromWindow(hwnd, 2)
                 info = MonitorInfo()
                 info.cbSize = ctypes.sizeof(info)
                 if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
                     work = info.rcWork
+                    # A fixed Tk minimum can be larger than a small display's work area.
+                    # Relax it during this native resize, then preserve the user's normal constraint.
+                    self.minsize(1, 1)
                     user32.SetWindowPos(hwnd, None, work.left, work.top,
                                         work.right - work.left, work.bottom - work.top,
                                         0x0040 | 0x0010)
+                    self.minsize(*self._restore_minimum_size)
                     self._custom_maximized = True
             else:
                 saved = self._restore_window_rect
@@ -3108,7 +3113,7 @@ class ChipView(ShellComponents, WorkspaceUI, Workbench, tk.Tk):
     def _apply_project(self, root, targets, index=0, sync_worker=True, loaded_symbols=None):
         self.remember_project()
         self._profile_key = None
-        self.project_root = Path(root)
+        self.project_root = Path(root).resolve()
         self.project_targets = targets
         self.project_path_var.set(str(root))
         target_names = [item.name for item in targets]
